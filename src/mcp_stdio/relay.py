@@ -229,9 +229,10 @@ def _enforce_utf8_stdio() -> None:
     one invalid byte on stdin raises ``UnicodeDecodeError`` in the stdin loop
     and kills the relay, and Windows pipes use the ANSI code page. stdin gets
     ``errors="replace"`` so a bad byte becomes U+FFFD in that one line instead
-    of a crash; that line is then forwarded with U+FFFD in place of the bad
-    byte, by design (the same trade serve already makes for its child's
-    output). stdout gets ``errors="backslashreplace"``: the only text UTF-8
+    of a crash; the line is recovered with U+FFFD in place of the bad byte,
+    by design (the same trade serve already makes for its child's output),
+    and then goes through the usual handling, which may forward it or
+    reject it (a modern request whose method is no longer ASCII, say). stdout gets ``errors="backslashreplace"``: the only text UTF-8
     cannot encode is a lone surrogate, and the escape it writes (``\\udXXX``)
     is still a valid JSON string escape.
 
@@ -277,7 +278,14 @@ def scrub_secrets(text: str) -> str:
 
 
 def log(msg: str) -> None:
-    """Log to stderr (visible in Claude Desktop/Code logs)."""
+    """Log to stderr (visible in Claude Desktop/Code logs).
+
+    With no stderr at all (``sys.stderr is None``, e.g. an embedding host),
+    the line is dropped: ``print(file=None)`` would write it to stdout, which
+    is the JSON-RPC wire.
+    """
+    if sys.stderr is None:
+        return
     print(f"[mcp-stdio] {scrub_secrets(msg)}", file=sys.stderr, flush=True)
 
 

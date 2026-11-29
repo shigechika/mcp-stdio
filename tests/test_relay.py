@@ -265,6 +265,16 @@ class TestEnforceUtf8Stdio:
         ]
 
 
+def test_log_without_stderr_never_writes_stdout(capsys):
+    """#495 review R2F1: print(file=None) falls back to stdout, the JSON-RPC
+    wire, so log() must drop the line when there is no stderr."""
+    from mcp_stdio.relay import log
+
+    with patch("mcp_stdio.relay.sys.stderr", None):
+        log("warning: should go nowhere")
+    assert capsys.readouterr().out == ""
+
+
 # --- _enforce_lf_stdio ---
 
 
