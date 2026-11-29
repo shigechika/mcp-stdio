@@ -5772,17 +5772,17 @@ class _OAuthProvider:
                 "consumed_at": now,
                 "expires_at": now + self.refresh_ttl,
             }
-            # Persist the rotation before minting: a crash between this block
-            # and _issue must leave the spent token tombstoned on disk, not
-            # replayable after a restart.
-            self._persist_locked()
-        return self._issue(
-            entry["user"],
-            entry["client_id"],
-            entry["scope"],
-            entry["resource"],
-            family=family,
-        )
+            # Mint in this same critical section (#507): releasing the lock
+            # between the rotation and the mint let a concurrent replay revoke
+            # the family first, and the pair minted afterwards survived it.
+            # _issue_locked persists the rotation and the new pair together.
+            return self._issue_locked(
+                entry["user"],
+                entry["client_id"],
+                entry["scope"],
+                entry["resource"],
+                family=family,
+            )
 
     def _issue(
         self,
@@ -5802,61 +5802,84 @@ class _OAuthProvider:
         just-spent authorization code under the same lock so a replay is
         detectable without a separate critical section.
         """
+        with self._lock:
+            return self._issue_locked(
+                user,
+                client_id,
+                scope,
+                resource,
+                family=family,
+                consumed_code=consumed_code,
+            )
+
+    def _issue_locked(
+        self,
+        user: str,
+        client_id: str,
+        scope: str,
+        resource: str | None,
+        *,
+        family: str | None = None,
+        consumed_code: str | None = None,
+    ) -> tuple[int, dict[str, Any]]:
+        """:meth:`_issue` for a caller that already holds ``self._lock``.
+
+        The refresh path mints here, in the critical section that rotated
+        the old token, so a family revoked by a concurrent replay can never
+        receive a pair minted after the revocation (#507).
+        """
         now = self._now()
         access = secrets.token_urlsafe(32)
         refresh = secrets.token_urlsafe(32)
-        with self._lock:
-            stores = (
-                self._access,
-                self._refresh,
-                self._consumed_codes,
-                self._consumed_refresh,
-                self._consumed_access,
-            )
-            if any(len(s) >= _STORE_CAP for s in stores):
-                self._gc_locked()
-                for s in stores:
-                    self._evict_to_capacity_locked(
-                        s,
-                        _STORE_CAP,
-                        # consumed_access alone needs origin-aware FIFO: it is
-                        # the only store that can receive a same-pass write
-                        # (the access eviction below, via tombstone_into) AND
-                        # already holds security-critical revocation
-                        # tombstones from _revoke_family_locked. refresh/codes
-                        # eviction never writes into consumed_refresh/
-                        # consumed_codes this way, so their cap-eviction stays
-                        # on the original expires_at ordering, unchanged.
-                        victim_key="consumed_at"
-                        if s is self._consumed_access
-                        else "expires_at",
-                        tombstone_into=self._consumed_access
-                        if s is self._access
-                        else None,
-                    )
-            self._access[access] = {
-                "user": user,
-                "client_id": client_id,
-                "scope": scope,
-                "resource": resource,
+        stores = (
+            self._access,
+            self._refresh,
+            self._consumed_codes,
+            self._consumed_refresh,
+            self._consumed_access,
+        )
+        if any(len(s) >= _STORE_CAP for s in stores):
+            self._gc_locked()
+            for s in stores:
+                self._evict_to_capacity_locked(
+                    s,
+                    _STORE_CAP,
+                    # consumed_access alone needs origin-aware FIFO: it is
+                    # the only store that can receive a same-pass write
+                    # (the access eviction below, via tombstone_into) AND
+                    # already holds security-critical revocation
+                    # tombstones from _revoke_family_locked. refresh/codes
+                    # eviction never writes into consumed_refresh/
+                    # consumed_codes this way, so their cap-eviction stays
+                    # on the original expires_at ordering, unchanged.
+                    victim_key="consumed_at"
+                    if s is self._consumed_access
+                    else "expires_at",
+                    tombstone_into=self._consumed_access if s is self._access else None,
+                )
+        self._access[access] = {
+            "user": user,
+            "client_id": client_id,
+            "scope": scope,
+            "resource": resource,
+            "family": family,
+            "expires_at": now + self.access_ttl,
+        }
+        self._refresh[refresh] = {
+            "user": user,
+            "client_id": client_id,
+            "scope": scope,
+            "resource": resource,
+            "family": family,
+            "expires_at": now + self.refresh_ttl,
+        }
+        if consumed_code is not None:
+            self._consumed_codes[consumed_code] = {
                 "family": family,
-                "expires_at": now + self.access_ttl,
-            }
-            self._refresh[refresh] = {
-                "user": user,
-                "client_id": client_id,
-                "scope": scope,
-                "resource": resource,
-                "family": family,
+                "consumed_at": now,
                 "expires_at": now + self.refresh_ttl,
             }
-            if consumed_code is not None:
-                self._consumed_codes[consumed_code] = {
-                    "family": family,
-                    "consumed_at": now,
-                    "expires_at": now + self.refresh_ttl,
-                }
-            self._persist_locked()
+        self._persist_locked()
         body: dict[str, Any] = {
             "access_token": access,
             "token_type": "Bearer",
