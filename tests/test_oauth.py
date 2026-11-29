@@ -2793,6 +2793,42 @@ class TestCallbackServer:
         assert cb_result.auth_code == "test_code_123"
         assert cb_result.state == "test_state"
 
+    def test_idle_connection_does_not_block_callback(self, monkeypatch):
+        """#490: a connection that is accepted but never sends a request (a
+        browser preconnect) must not park the single-threaded server; the real
+        /callback behind it is still handled."""
+        import socket
+        from http.server import HTTPServer
+
+        monkeypatch.setattr("mcp_stdio.oauth._CALLBACK_READ_TIMEOUT", 0.3)
+        cb_result = CallbackResult()
+        server = HTTPServer(("127.0.0.1", 0), _make_callback_handler(cb_result))
+        server.timeout = 0.5
+        port = server.server_address[1]
+        done = threading.Event()
+
+        def serve():
+            while not done.is_set():
+                server.handle_request()
+
+        idle = socket.create_connection(("127.0.0.1", port))
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        try:
+            # Let the server accept the idle socket first, so the callback
+            # really queues behind it.
+            time.sleep(0.1)
+            resp = httpx.get(
+                f"http://127.0.0.1:{port}/callback?code=c1&state=s1", timeout=5
+            )
+            assert resp.status_code == 200
+            assert cb_result.auth_code == "c1"
+        finally:
+            done.set()
+            idle.close()
+            t.join(timeout=2)
+            server.server_close()
+
     def test_callback_response_has_security_headers(self):
         """: the callback page sets Cache-Control: no-store and
         Referrer-Policy: no-referrer — defense-in-depth, since the callback URL
