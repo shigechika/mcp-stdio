@@ -1092,6 +1092,21 @@ class CallbackResult:
     iss: str | None = None  # RFC 9207 issuer identifier, if the AS returned it
 
 
+# Read timeout for one accepted connection on the loopback callback server
+# (#490). The server is single-threaded, so a connection that is accepted but
+# never sends a request (a browser preconnect, a spare keep-alive socket)
+# would otherwise park the only thread in readline() and the real /callback
+# would queue behind it until --oauth-timeout. A browser sends its request as
+# soon as it connects, and one that reuses a timed-out socket retries the
+# idempotent GET on a new connection, so a short value is enough; idle
+# sockets are still drained one at a time, so N of them delay the callback
+# by up to N times this. It bounds each socket read, not the whole request:
+# a local process trickling bytes could still hold the thread, which is out
+# of scope here (a local process can disrupt the flow in other ways, and the
+# state check keeps it from completing it).
+_CALLBACK_READ_TIMEOUT = 2.0
+
+
 def _make_callback_handler(
     result: CallbackResult,
 ) -> type[BaseHTTPRequestHandler]:
@@ -1102,6 +1117,11 @@ def _make_callback_handler(
     """
 
     class Handler(BaseHTTPRequestHandler):
+        # StreamRequestHandler.setup() applies this to the accepted socket;
+        # handle_one_request() catches the timeout and closes the connection,
+        # so the serve loop moves on to the next one. See #490.
+        timeout = _CALLBACK_READ_TIMEOUT
+
         def do_GET(self) -> None:  # noqa: N802
             # Reject everything that isn't the registered redirect_uri path.
             # Browser prefetch / favicon / stray tabs on 127.0.0.1 would
