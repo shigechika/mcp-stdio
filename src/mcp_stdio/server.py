@@ -8486,13 +8486,15 @@ def serve_main(argv: list[str]) -> None:
         log("warning: stripped whitespace around the static bearer token")
     if auth_token is not None:
         # Refuse only what can never match, so every token that works today
-        # still starts (#498). A control character cannot travel in a header
-        # value. http.server decodes header values as ISO-8859-1, so a
+        # still starts (#498). A control character other than HTAB cannot
+        # travel in a header value (RFC 9110 Sec. 5.5 allows HTAB inside one,
+        # and a token with an inner tab matches today). http.server decodes
+        # header values as ISO-8859-1, so a
         # character beyond it can never arrive intact. A Latin-1 character
         # does match when the client sends ISO-8859-1 bytes (http.client and
         # requests do), but not when it sends UTF-8; RFC 6750's b64token is
         # ASCII-only, so say so instead of refusing.
-        if any(c < " " or c == "\x7f" for c in auth_token):
+        if any((c < " " and c != "\t") or c == "\x7f" for c in auth_token):
             parser.error(
                 f"--auth-token / {_SERVE_TOKEN_ENV} must not contain control characters"
             )

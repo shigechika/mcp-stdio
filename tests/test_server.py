@@ -728,21 +728,40 @@ def test_serve_main_rejects_token_beyond_latin1(monkeypatch, capsys, source):
     assert "beyond ISO-8859-1" in capsys.readouterr().err
 
 
-def test_serve_main_rejects_control_character_in_token(monkeypatch, capsys):
+@pytest.mark.parametrize("token", ["to\x01ken", "to\x7fken", "to\nken", "to\rken"])
+def test_serve_main_rejects_control_character_in_token(monkeypatch, capsys, token):
+    """A control character inside the token (DEL, and CR/LF that are not at
+    an edge) cannot travel in a header value, so it can never match."""
     monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
-    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "to\x01ken")
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", token)
     with pytest.raises(SystemExit):
         server.serve_main(["--", "true"])
     assert "control characters" in capsys.readouterr().err
 
 
-def test_serve_main_strips_crlf_env_file_residue(monkeypatch):
-    """A CRLF env file leaves a trailing CR; it is stripped like a space."""
+def test_serve_main_keeps_a_token_with_an_inner_tab(monkeypatch, capsys):
+    """#501 review: RFC 9110 Sec. 5.5 allows HTAB inside a field value, and a
+    token with an inner tab matches today, so it keeps starting."""
     captured = {}
     monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
-    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tok\r")
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "foo\tbar")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "foo\tbar"
+    assert "control characters" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("token", ["tok\r", "tok\n", "tok\r\n"])
+def test_serve_main_strips_crlf_env_file_residue(monkeypatch, capsys, token):
+    """A CRLF env file leaves a trailing CR (or LF); it is stripped like a
+    space, with the warning on stderr and nothing on stdout."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", token)
     server.serve_main(["--", "true"])
     assert captured["auth_token"] == "tok"
+    out, err = capsys.readouterr()
+    assert "stripped whitespace" in err
+    assert out == ""
 
 
 def test_serve_main_keeps_a_latin1_token_with_a_warning(monkeypatch, capsys):
@@ -779,13 +798,14 @@ def test_latin1_token_sent_as_latin1_bytes_matches(auth_latin1_gateway):
     assert resp.getheader("mcp-session-id")
 
 
-def test_serve_main_accepts_ascii_punctuation_in_static_token(monkeypatch):
+def test_serve_main_accepts_ascii_punctuation_in_static_token(monkeypatch, capsys):
     """ASCII outside b64token keeps working."""
     captured = {}
     monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
     monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tok!en#1")
     server.serve_main(["--", "true"])
     assert captured["auth_token"] == "tok!en#1"
+    assert "not ASCII" not in capsys.readouterr().err
 
 
 def test_serve_main_rejects_zero_max_sessions():
