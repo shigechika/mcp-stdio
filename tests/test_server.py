@@ -4090,14 +4090,18 @@ def test_token_store_firestore_failed_redemption_does_not_resurrect_code(
     written the shared document. The persist merges, and the remote copy of
     the code must not come back to p1 or to the document."""
     ref = ("oauth-state", "doc")
-    p1 = _provider(firestore_ref=ref)
+    clock = [1000.0]
+    p1 = _provider(firestore_ref=ref, now=lambda: clock[0])
     cid, verifier, code = _authorize_only(p1)
-    p2 = _provider(firestore_ref=ref)
+    p2 = _provider(firestore_ref=ref, now=lambda: clock[0])
     _direct_flow(p2)  # moves the document's write_nonce past p1's
 
     status, resp = _redeem(p1, cid, "x" * 43, code)  # wrong PKCE verifier
     assert status == 400 and resp["error"] == "invalid_grant", resp
     assert code not in fake_firestore[ref]["codes"]
+    # Past the grace window, so only the missing family keeps this replay
+    # from being treated as a theft signal.
+    clock[0] += server._REUSE_GRACE_SECS + 5
     status, resp = _redeem(p1, cid, verifier, code)
     assert status == 400, resp
     # The code never issued a token: a plain denial, not a revocation.
@@ -4133,6 +4137,28 @@ def test_failed_redemptions_keep_code_tombstones_within_cap(monkeypatch):
         status, _ = _redeem(prov, cid, "x" * 43, code)
         assert status == 400
     assert len(prov._consumed_codes) <= 3
+
+
+def test_failed_redemption_does_not_evict_a_grant_tombstone(monkeypatch):
+    """#508 review: with the tombstone store full, a failed exchange makes
+    room from family-less markers, never from a tombstone that would let a
+    later replay revoke a live grant."""
+    monkeypatch.setattr(server, "_STORE_CAP", 3)
+    clock = [1000.0]
+    prov = _provider(now=lambda: clock[0])
+    cid, verifier, code = _authorize_only(prov)
+    status, tok = _redeem(prov, cid, verifier, code)
+    assert status == 200, tok
+    for _ in range(4):
+        clock[0] += 1
+        fcid, _, fcode = _authorize_only(prov)
+        status, _ = _redeem(prov, fcid, "x" * 43, fcode)
+        assert status == 400
+    assert prov._consumed_codes[code]["family"] == code
+    clock[0] += server._REUSE_GRACE_SECS + 5
+    status, resp = _redeem(prov, cid, verifier, code)
+    assert status == 400 and "revoked" in resp["error_description"], resp
+    assert prov.validate_access_token(tok["access_token"]) is False
 
 
 def test_merge_keeps_the_family_bearing_code_tombstone():

@@ -5653,12 +5653,29 @@ class _OAuthProvider:
                 # another instance wrote since we last saw it, and the merge
                 # unions ``codes`` filtered only by tombstones: without one the
                 # remote copy of this code came straight back. ``family`` stays
-                # None until _issue() records the grant; a code that fails
-                # validation keeps None, so replaying it revokes nothing.
+                # None until _issue() records the grant. A code that fails
+                # validation keeps None in this instance's marker, so replaying
+                # it here revokes nothing -- unless the persist's merge adopts a
+                # family-bearing tombstone another instance wrote for the same
+                # code, which then revokes that instance's grant as it should.
                 if len(self._consumed_codes) >= _STORE_CAP:
                     # A failed redemption returns before _issue(), where this
-                    # store's cap is otherwise enforced.
+                    # store's cap is otherwise enforced. Make room from the
+                    # family-less markers first: a family-bearing tombstone is
+                    # what lets a later replay revoke a live grant, and a
+                    # failed exchange must not push one out.
                     self._gc_locked()
+                    spare = sorted(
+                        (
+                            k
+                            for k, v in self._consumed_codes.items()
+                            if v["family"] is None
+                        ),
+                        key=lambda k: self._consumed_codes[k]["consumed_at"],
+                    )
+                    overflow = len(self._consumed_codes) - (_STORE_CAP - 1)
+                    for k in spare[: max(overflow, 0)]:
+                        del self._consumed_codes[k]
                     self._evict_to_capacity_locked(self._consumed_codes, _STORE_CAP)
                 self._consumed_codes[code] = {
                     "family": None,
