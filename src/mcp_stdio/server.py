@@ -4385,6 +4385,22 @@ def _merge_oauth_snapshots(
         if not isinstance(local_store, dict):
             local_store = {}
         merged[key] = {**remote_store, **local_store}
+    for _, tomb_key in _OAUTH_TOMBSTONE_PAIRS:
+        # A local tombstone without a family (a code spent here but never
+        # issued, #503) must not hide a remote one that records the grant it
+        # issued, or a later replay could no longer revoke that family.
+        remote_tombs = remote.get(tomb_key)
+        if not isinstance(remote_tombs, dict):
+            continue
+        for k, v in merged[tomb_key].items():
+            r = remote_tombs.get(k)
+            if (
+                isinstance(v, dict)
+                and v.get("family") is None
+                and isinstance(r, dict)
+                and r.get("family") is not None
+            ):
+                merged[tomb_key][k] = r
     for live_key, tomb_key in _OAUTH_TOMBSTONE_PAIRS:
         tombstoned = merged[tomb_key].keys()
         merged[live_key] = {
@@ -5639,6 +5655,11 @@ class _OAuthProvider:
                 # remote copy of this code came straight back. ``family`` stays
                 # None until _issue() records the grant; a code that fails
                 # validation keeps None, so replaying it revokes nothing.
+                if len(self._consumed_codes) >= _STORE_CAP:
+                    # A failed redemption returns before _issue(), where this
+                    # store's cap is otherwise enforced.
+                    self._gc_locked()
+                    self._evict_to_capacity_locked(self._consumed_codes, _STORE_CAP)
                 self._consumed_codes[code] = {
                     "family": None,
                     "consumed_at": now,
@@ -5647,14 +5668,14 @@ class _OAuthProvider:
             else:
                 # RFC 6749 Sec. 4.1.2: a code used more than once MUST be denied
                 # AND SHOULD revoke the tokens previously issued from it. A live
-                # tombstone (set on successful issuance below) marks a real
-                # reuse; outside the grace window it is a theft signal and we
-                # revoke the family. Within the window it is a benign retry /
-                # concurrent double-submit, so deny without revoking (falls
-                # through to the plain denial). A code that never issued a token
-                # (failed validation) leaves no tombstone — plain denial too.
-                # A tombstone without a family is a code that never issued a
-                # token (#503): nothing to revoke, so a plain denial.
+                # tombstone that carries a family (set on successful issuance)
+                # marks a real reuse; outside the grace window it is a theft
+                # signal and we revoke the family. Within the window it is a
+                # benign retry / concurrent double-submit, so deny without
+                # revoking (falls through to the plain denial). A tombstone
+                # without a family (#503) is a code that was spent but never
+                # issued a token: it blocks resurrection, revokes nothing, and
+                # the replay gets the plain denial too.
                 tomb = self._consumed_codes.get(code)
                 if (
                     tomb is not None

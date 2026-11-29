@@ -4123,6 +4123,38 @@ def test_token_store_firestore_redeemed_code_not_resurrected_by_merge(
     assert status == 400, resp
 
 
+def test_failed_redemptions_keep_code_tombstones_within_cap(monkeypatch):
+    """#503 review: a failed redemption returns before _issue(), so the new
+    tombstone path must enforce the store cap itself."""
+    monkeypatch.setattr(server, "_STORE_CAP", 3)
+    prov = _provider()
+    for _ in range(6):
+        cid, _, code = _authorize_only(prov)
+        status, _ = _redeem(prov, cid, "x" * 43, code)
+        assert status == 400
+    assert len(prov._consumed_codes) <= 3
+
+
+def test_merge_keeps_the_family_bearing_code_tombstone():
+    """#503 review: a stale instance's family-less tombstone for a code that
+    another instance already redeemed must not erase the grant family the
+    remote tombstone records, or a later replay could not revoke it."""
+    remote = {
+        "version": server._STATE_VERSION,
+        "consumed_codes": {
+            "c1": {"family": "c1", "consumed_at": 1.0, "expires_at": 9.0}
+        },
+    }
+    local = {
+        "version": server._STATE_VERSION,
+        "consumed_codes": {
+            "c1": {"family": None, "consumed_at": 2.0, "expires_at": 9.0}
+        },
+    }
+    merged = server._merge_oauth_snapshots(remote, local)
+    assert merged["consumed_codes"]["c1"]["family"] == "c1"
+
+
 def test_token_store_firestore_concurrent_writers_both_survive(fake_firestore):
     # Two instances start from the SAME empty document (a Cloud Run revision
     # overlap): neither has seen the other's writes yet.
