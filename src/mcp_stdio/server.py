@@ -8164,7 +8164,8 @@ def serve_main(argv: list[str]) -> None:
         help=(
             "Require this static bearer token on MCP requests "
             f"(or set {_SERVE_TOKEN_ENV}; the env var is preferred since a flag "
-            "value is visible in `ps`). Omit for no authentication."
+            "value is visible in `ps`). Use ASCII, as RFC 6750 requires. Omit "
+            "for no authentication."
         ),
     )
     parser.add_argument(
@@ -8473,15 +8474,50 @@ def serve_main(argv: list[str]) -> None:
         auth_token = os.environ.get(_SERVE_TOKEN_ENV)
     if not auth_token:
         auth_token = None
-    elif auth_token != auth_token.strip(" \t"):
+    elif auth_token != auth_token.strip(" \t\r\n"):
         # _bearer_token drops the whitespace around a presented token (#492),
-        # so a configured token that keeps it (a stray space in an env file)
-        # could never match. Strip it once here, loudly; a token that is only
-        # whitespace is a configuration error, never "no auth".
-        auth_token = auth_token.strip(" \t")
+        # so a configured token that keeps it (a stray space in an env file,
+        # or the CR a CRLF env file leaves behind) could never match. Strip it
+        # once here, loudly; a token that is only whitespace is a
+        # configuration error, never "no auth".
+        auth_token = auth_token.strip(" \t\r\n")
         if not auth_token:
             parser.error(f"--auth-token / {_SERVE_TOKEN_ENV} is only whitespace")
         log("warning: stripped whitespace around the static bearer token")
+    if auth_token is not None:
+        # Refuse only what can never match, so every token that works today
+        # still starts (#498). CR and LF cannot travel inside one field line:
+        # a bare one ends the line, and a folded one (obs-fold) is something
+        # a sender MUST NOT generate and a server or proxy must reject or
+        # replace with SP (RFC 9112 Sec. 5.2). Other control characters are
+        # outside RFC 9110 Sec. 5.5's field-value grammar (HTAB aside), but
+        # Python's http.client sends them and http.server keeps them, so a
+        # token holding one matches today: warn instead of refusing.
+        # http.server decodes header values as ISO-8859-1, so a character
+        # beyond it can never arrive intact. A Latin-1 character does match
+        # when the client sends ISO-8859-1 bytes (http.client and requests
+        # do), but not when it sends UTF-8; RFC 6750's b64token is
+        # ASCII-only, so say so instead of refusing.
+        if "\r" in auth_token or "\n" in auth_token:
+            parser.error(f"--auth-token / {_SERVE_TOKEN_ENV} must not contain CR or LF")
+        if any((c < " " and c != "\t") or c == "\x7f" for c in auth_token):
+            log(
+                "warning: the static bearer token has control characters; "
+                "many clients refuse to send them (RFC 9110 field values "
+                "exclude them)"
+            )
+        if any(ord(c) > 0xFF for c in auth_token):
+            parser.error(
+                f"--auth-token / {_SERVE_TOKEN_ENV} has characters beyond "
+                "ISO-8859-1, which can never match; use an ASCII token "
+                "(RFC 6750 bearer tokens are ASCII-only)"
+            )
+        if not auth_token.isascii():
+            log(
+                "warning: the static bearer token is not ASCII; it matches only "
+                "for clients that send ISO-8859-1 bytes (RFC 6750 bearer tokens "
+                "are ASCII-only)"
+            )
 
     # --- embedded OAuth AS setup ---
     oauth = None

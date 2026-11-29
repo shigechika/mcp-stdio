@@ -115,7 +115,7 @@ Arguments:
 
 | フラグ | 環境変数 | 説明 |
 |--------|---------|------|
-| `--auth-token TOKEN` | `MCP_STDIO_SERVE_TOKEN` | 静的ベアラートークン（OAuth リソースサーバーとして機能；オプション） |
+| `--auth-token TOKEN` | `MCP_STDIO_SERVE_TOKEN` | 静的ベアラートークン。RFC 6750 のとおり ASCII で指定する（OAuth リソースサーバーとして機能；オプション） |
 | `--enable-oauth` | — | 組み込み OAuth 2.1 認可サーバーを有効化（PKCE auth-code、DCR、リフレッシュ） |
 | `--public-url URL` | — | issuer と well-known ドキュメントをピンするパブリック HTTPS URL（リバースプロキシの背後では強く推奨。省略しても serve は起動する） |
 | `--trusted-user-header HEADER` | — | 認証済みユーザーを含む HTTP ヘッダー名（フロントプロキシがクライアント提供のコピーをストリップするため信頼） |

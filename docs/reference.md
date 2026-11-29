@@ -115,7 +115,7 @@ Arguments:
 
 | Flag | Environment Variable | Description |
 |------|----------------------|-------------|
-| `--auth-token TOKEN` | `MCP_STDIO_SERVE_TOKEN` | Static bearer token (acts as OAuth Resource Server; optional) |
+| `--auth-token TOKEN` | `MCP_STDIO_SERVE_TOKEN` | Static bearer token; use ASCII, as RFC 6750 requires (acts as OAuth Resource Server; optional) |
 | `--enable-oauth` | — | Enable embedded OAuth 2.1 Authorization Server (PKCE auth-code, DCR, refresh) |
 | `--public-url URL` | — | Public HTTPS URL pinning the issuer and well-known documents (strongly recommended behind a reverse proxy; serve still starts without it) |
 | `--trusted-user-header HEADER` | — | HTTP header name containing the authenticated user (trusted only because the fronting proxy strips client-supplied copies) |

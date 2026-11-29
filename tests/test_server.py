@@ -711,6 +711,119 @@ def test_serve_main_rejects_whitespace_only_static_token(monkeypatch):
         server.serve_main(["--", "true"])
 
 
+@pytest.mark.parametrize("source", ["env", "flag"])
+def test_serve_main_rejects_token_beyond_latin1(monkeypatch, capsys, source):
+    """#498: http.server decodes header values as ISO-8859-1, so a character
+    beyond it can never arrive intact; serve refuses such a token at startup
+    instead of answering every request with 401."""
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
+    argv = ["--", "true"]
+    if source == "env":
+        monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tōken")
+    else:
+        monkeypatch.delenv("MCP_STDIO_SERVE_TOKEN", raising=False)
+        argv = ["--auth-token", "tōken", *argv]
+    with pytest.raises(SystemExit):
+        server.serve_main(argv)
+    assert "beyond ISO-8859-1" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("token", ["to\nken", "to\rken", "to\r\n ken"])
+def test_serve_main_rejects_cr_or_lf_in_token(monkeypatch, capsys, token):
+    """CR or LF that is not at an edge cannot travel inside one field line
+    (bare, it ends the line; folded, RFC 9112 Sec. 5.2 forbids it), so it
+    can never match."""
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", token)
+    with pytest.raises(SystemExit):
+        server.serve_main(["--", "true"])
+    assert "must not contain CR or LF" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("token", ["to\x01ken", "to\x7fken"])
+def test_serve_main_keeps_a_control_character_token_with_a_warning(
+    monkeypatch, capsys, token
+):
+    """#501 review: http.client sends DEL and C0 controls and http.server
+    keeps them, so such a token matches today; it keeps starting with a
+    warning."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", token)
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == token
+    assert "control characters" in capsys.readouterr().err
+
+
+def test_serve_main_keeps_a_token_with_an_inner_tab(monkeypatch, capsys):
+    """#501 review: RFC 9110 Sec. 5.5 allows HTAB inside a field value, and a
+    token with an inner tab matches today, so it keeps starting."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "foo\tbar")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "foo\tbar"
+    assert "control characters" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("token", ["tok\r", "tok\n", "tok\r\n"])
+def test_serve_main_strips_crlf_env_file_residue(monkeypatch, capsys, token):
+    """A CRLF env file leaves a trailing CR (or LF); it is stripped like a
+    space, with the warning on stderr and nothing on stdout."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", token)
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "tok"
+    out, err = capsys.readouterr()
+    assert "stripped whitespace" in err
+    assert out == ""
+
+
+def test_serve_main_keeps_a_latin1_token_with_a_warning(monkeypatch, capsys):
+    """#498 review: a Latin-1 token matches for clients that send ISO-8859-1
+    bytes, so it must keep starting; it only gets a warning."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "café")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "café"
+    assert "not ASCII" in capsys.readouterr().err
+
+
+def test_latin1_token_sent_as_latin1_bytes_matches(auth_latin1_gateway):
+    """The compatibility being kept: http.client sends a str header as
+    ISO-8859-1, and http.server decodes it back to the same str."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(auth_latin1_gateway)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        conn.request(
+            "POST",
+            parts.path,
+            body=json.dumps({"jsonrpc": "2.0", "id": "init", "method": "initialize"}),
+            headers={"Authorization": "Bearer café"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+    finally:
+        conn.close()
+    assert resp.status == 200
+    assert resp.getheader("mcp-session-id")
+
+
+def test_serve_main_accepts_ascii_punctuation_in_static_token(monkeypatch, capsys):
+    """ASCII outside b64token keeps working."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tok!en#1")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "tok!en#1"
+    assert "not ASCII" not in capsys.readouterr().err
+
+
 def test_serve_main_rejects_zero_max_sessions():
     with pytest.raises(SystemExit):
         server.serve_main(["--max-sessions", "0", "--", "true"])
@@ -1051,6 +1164,23 @@ def auth_gateway():
     url = f"http://{host}:{port}/mcp"
     try:
         yield url, registry
+    finally:
+        httpd.shutdown()
+        registry.shutdown_all()
+        httpd.server_close()
+
+
+@pytest.fixture()
+def auth_latin1_gateway():
+    """A gateway whose static token is a Latin-1 (non-ASCII) string."""
+    httpd, registry = server.build_server(
+        _BACKEND, host="127.0.0.1", port=0, auth_token="café"
+    )
+    host, port = httpd.server_address[0], httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://{host}:{port}/mcp"
     finally:
         httpd.shutdown()
         registry.shutdown_all()
