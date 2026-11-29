@@ -1062,6 +1062,67 @@ def test_auth_wrong_token_returns_401(auth_gateway):
     assert resp.status_code == 401
 
 
+@pytest.mark.parametrize(
+    "value",
+    ["bearer {t}", "BEARER {t}", "Bearer  {t}"],
+)
+def test_auth_bearer_scheme_is_case_insensitive(auth_gateway, value):
+    """#492: RFC 7235 Sec. 2.1 auth-scheme is case-insensitive and RFC 6750
+    Sec. 2.1 allows 1*SP before the token; trailing whitespace is not part of
+    the token."""
+    url, _ = auth_gateway
+    sid, _ = _init(url, headers={"Authorization": value.format(t=_TOKEN)})
+    assert sid
+
+
+@pytest.mark.parametrize("value", ["Bearer{t}", "Basic {t}"])
+def test_auth_non_bearer_values_stay_rejected(auth_gateway, value):
+    url, _ = auth_gateway
+    resp = httpx.post(
+        url,
+        content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "echo"}),
+        headers={"Authorization": value.format(t=_TOKEN)},
+        timeout=10,
+    )
+    assert resp.status_code == 401
+    # No bearer token was presented, so the challenge carries no error.
+    assert "invalid_token" not in resp.headers["www-authenticate"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("Bearer tok", "tok"),
+        ("bearer tok", "tok"),
+        ("Bearer   tok", "tok"),
+        # The stdlib keeps trailing whitespace; httpx refuses to send it, so
+        # this case is checked here rather than over HTTP.
+        ("Bearer tok \t", "tok"),
+        ("Bearer ", None),
+        ("Bearer", None),
+        ("Bearertok", None),
+        ("Basic tok", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_bearer_token_parsing(value, expected):
+    assert server._bearer_token(value) == expected
+
+
+def test_auth_lowercase_wrong_token_gets_invalid_token(auth_gateway):
+    """The challenge path parses the header the same way as the gate."""
+    url, _ = auth_gateway
+    resp = httpx.post(
+        url,
+        content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "echo"}),
+        headers={"Authorization": "bearer nope"},
+        timeout=10,
+    )
+    assert resp.status_code == 401
+    assert 'error="invalid_token"' in resp.headers["www-authenticate"]
+
+
 def test_auth_valid_token_returns_200(auth_gateway):
     url, _ = auth_gateway
     auth = {"Authorization": f"Bearer {_TOKEN}"}

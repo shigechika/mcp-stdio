@@ -3490,6 +3490,26 @@ _MAX_REAP_INTERVAL_SECS = 60.0
 _STATIC_PRINCIPAL = "\x00static-token"
 
 
+def _bearer_token(authorization: str | None) -> str | None:
+    """Return the bearer token from an ``Authorization`` value, or None (#492).
+
+    RFC 7235 Sec. 2.1 (carried into RFC 9110 Sec. 11.1) makes the auth-scheme
+    case-insensitive, and RFC 6750 Sec. 2.1 puts ``1*SP`` between the scheme
+    and the token, so ``bearer tok`` and two spaces before the token are the
+    same credentials as ``Bearer tok``. Trailing whitespace, which the stdlib
+    header parser keeps, is not part of the token either. A value with no
+    space after the scheme (``Bearer<token>``) is not this syntax and stays
+    unrecognised.
+    """
+    if not authorization:
+        return None
+    scheme, sep, rest = authorization.partition(" ")
+    if not sep or scheme.lower() != "bearer":
+        return None
+    token = rest.strip(" \t")
+    return token or None
+
+
 class _Session:
     """A live MCP session: its backend child, last activity, and owner.
 
@@ -6362,9 +6382,7 @@ class _Handler(BaseHTTPRequestHandler):
         with the gate (no second resolve that could expire in between).
         """
         self._principal = None
-        auth = self.headers.get("Authorization", "")
-        prefix = "Bearer "
-        token = auth[len(prefix) :] if auth.startswith(prefix) else ""
+        token = _bearer_token(self.headers.get("Authorization"))
         if (
             self.auth_token is not None
             and token
@@ -6395,7 +6413,7 @@ class _Handler(BaseHTTPRequestHandler):
         # client discovers how to authenticate (adding error there would be a
         # spec violation). RFC 9728 Sec. 5.1: always include the
         # resource_metadata pointer.
-        token_presented = self.headers.get("Authorization", "").startswith("Bearer ")
+        token_presented = _bearer_token(self.headers.get("Authorization")) is not None
         params = []
         if token_presented:
             params.append('error="invalid_token"')
