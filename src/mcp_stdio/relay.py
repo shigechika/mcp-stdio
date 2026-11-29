@@ -229,22 +229,32 @@ def _enforce_utf8_stdio() -> None:
     one invalid byte on stdin raises ``UnicodeDecodeError`` in the stdin loop
     and kills the relay, and Windows pipes use the ANSI code page. stdin gets
     ``errors="replace"`` so a bad byte becomes U+FFFD in that one line instead
-    of a crash. stdout gets ``errors="backslashreplace"``: the only text UTF-8
+    of a crash; that line is then forwarded with U+FFFD in place of the bad
+    byte, by design (the same trade serve already makes for its child's
+    output). stdout gets ``errors="backslashreplace"``: the only text UTF-8
     cannot encode is a lone surrogate, and the escape it writes (``\\udXXX``)
     is still a valid JSON string escape.
 
     Called by the CLI right before ``run()`` / ``run_sse()``, not at import
     time, so importing this module never re-encodes a host's streams. A
-    stream without ``reconfigure()`` (or one that refuses it) is left alone.
+    stream without ``reconfigure()`` is left alone; one that refuses it
+    (including a host stream whose ``reconfigure`` takes only ``newline``)
+    is left alone too, with a one-line warning so a returning crash has an
+    explanation in stderr.
     """
-    for stream, errors in ((sys.stdin, "replace"), (sys.stdout, "backslashreplace")):
+    for name, stream, errors in (
+        ("stdin", sys.stdin, "replace"),
+        ("stdout", sys.stdout, "backslashreplace"),
+    ):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
             continue
         try:
             reconfigure(encoding="utf-8", errors=errors)
-        except (ValueError, OSError):
-            pass
+        except (ValueError, OSError, TypeError) as exc:
+            log(
+                f"warning: could not switch {name} to UTF-8 ({exc}); keeping its encoding"
+            )
 
 
 # Matches the userinfo of a URL: the ``//user:pass@`` between the scheme

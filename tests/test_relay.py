@@ -219,16 +219,24 @@ class TestEnforceUtf8Stdio:
             ("stdout", {"encoding": "utf-8", "errors": "backslashreplace"}),
         ]
 
-    def test_stream_refusing_reconfigure_is_tolerated(self):
+    def test_stream_refusing_reconfigure_is_tolerated(self, capsys):
         class Refusing:
             def reconfigure(self, **kw):
                 raise io.UnsupportedOperation("not reconfigurable")
 
+        class NewlineOnly:
+            # A host stream that accepts the LF setup but not an encoding.
+            def reconfigure(self, *, newline=None):
+                pass
+
         with (
             patch("mcp_stdio.relay.sys.stdin", Refusing()),
-            patch("mcp_stdio.relay.sys.stdout", object()),
+            patch("mcp_stdio.relay.sys.stdout", NewlineOnly()),
         ):
             _enforce_utf8_stdio()
+        err = capsys.readouterr().err
+        assert "could not switch stdin to UTF-8" in err
+        assert "could not switch stdout to UTF-8" in err
 
     def test_invalid_byte_and_non_ascii_survive_a_non_utf8_locale(self):
         """End to end in a child whose standard streams start as strict ASCII

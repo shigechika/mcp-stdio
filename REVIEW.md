@@ -39,7 +39,12 @@ below) and `CLAUDE.md`, both of which the reviewer also receives.
   blocking is dropping the check, not declining `_emit`.
 - **Breaking a protocol-era invariant (§6).** Wire-changing behavior
   reachable from a legacy request without an era gate, a new `-32002`,
-  or an invented code inside `-32020..-32099`.
+  or an invented code inside `-32020..-32099`. One exception: a fix that
+  stops a legacy path from crashing, or makes it follow an RFC or spec
+  rule it broke (a case-insensitive auth-scheme, UTF-8 on stdio), is not
+  a freeze violation when the pull request names it as a reviewed
+  exception. Report it as advisory, and still block any diff to the pin
+  file below.
 - **Any diff at all to `tests_integration/test_serve_legacy_pin.py`.**
   That file's own module docstring settles the scope: the zero-diff
   claim is "LITERAL, with no exceptions carved into it", and tests
