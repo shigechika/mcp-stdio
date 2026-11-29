@@ -691,6 +691,26 @@ def test_reaper_thread_evicts_idle_session():
         reg.shutdown_all()
 
 
+def test_serve_main_strips_whitespace_around_static_token(monkeypatch, capsys):
+    """#492 review: _bearer_token drops whitespace around a presented token,
+    so a configured token with a stray space would never match; it is
+    stripped once at startup, with a warning."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", " tok\t")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "tok"
+    assert "stripped whitespace" in capsys.readouterr().err
+
+
+def test_serve_main_rejects_whitespace_only_static_token(monkeypatch):
+    """A whitespace-only token is a configuration error, never 'no auth'."""
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "  ")
+    with pytest.raises(SystemExit):
+        server.serve_main(["--", "true"])
+
+
 def test_serve_main_rejects_zero_max_sessions():
     with pytest.raises(SystemExit):
         server.serve_main(["--max-sessions", "0", "--", "true"])
@@ -1060,6 +1080,70 @@ def test_auth_wrong_token_returns_401(auth_gateway):
         timeout=10,
     )
     assert resp.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "value",
+    ["bearer {t}", "BEARER {t}", "Bearer  {t}"],
+)
+def test_auth_bearer_scheme_is_case_insensitive(auth_gateway, value):
+    """#492: RFC 7235 Sec. 2.1 auth-scheme is case-insensitive and RFC 6750
+    Sec. 2.1 allows 1*SP before the token. Trailing whitespace is covered by
+    test_bearer_token_parsing, since httpx will not send it."""
+    url, _ = auth_gateway
+    sid, _ = _init(url, headers={"Authorization": value.format(t=_TOKEN)})
+    assert sid
+
+
+@pytest.mark.parametrize("value", ["Bearer{t}", "Basic {t}"])
+def test_auth_non_bearer_values_stay_rejected(auth_gateway, value):
+    url, _ = auth_gateway
+    resp = httpx.post(
+        url,
+        content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "echo"}),
+        headers={"Authorization": value.format(t=_TOKEN)},
+        timeout=10,
+    )
+    assert resp.status_code == 401
+    # No bearer token was presented, so the challenge carries no error.
+    assert "invalid_token" not in resp.headers["www-authenticate"]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("Bearer tok", "tok"),
+        ("bearer tok", "tok"),
+        ("Bearer   tok", "tok"),
+        # The stdlib keeps trailing whitespace; httpx refuses to send it, so
+        # this case is checked here rather than over HTTP.
+        ("Bearer tok \t", "tok"),
+        # 1*SP only: a tab in the separator is not bearer syntax.
+        ("Bearer \ttok", "\ttok"),
+        ("Bearer\ttok", None),
+        ("Bearer ", None),
+        ("Bearer", None),
+        ("Bearertok", None),
+        ("Basic tok", None),
+        ("", None),
+        (None, None),
+    ],
+)
+def test_bearer_token_parsing(value, expected):
+    assert server._bearer_token(value) == expected
+
+
+def test_auth_lowercase_wrong_token_gets_invalid_token(auth_gateway):
+    """The challenge path parses the header the same way as the gate."""
+    url, _ = auth_gateway
+    resp = httpx.post(
+        url,
+        content=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "echo"}),
+        headers={"Authorization": "bearer nope"},
+        timeout=10,
+    )
+    assert resp.status_code == 401
+    assert 'error="invalid_token"' in resp.headers["www-authenticate"]
 
 
 def test_auth_valid_token_returns_200(auth_gateway):
