@@ -691,6 +691,26 @@ def test_reaper_thread_evicts_idle_session():
         reg.shutdown_all()
 
 
+def test_serve_main_strips_whitespace_around_static_token(monkeypatch, capsys):
+    """#492 review: _bearer_token drops whitespace around a presented token,
+    so a configured token with a stray space would never match; it is
+    stripped once at startup, with a warning."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", " tok\t")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "tok"
+    assert "stripped whitespace" in capsys.readouterr().err
+
+
+def test_serve_main_rejects_whitespace_only_static_token(monkeypatch):
+    """A whitespace-only token is a configuration error, never 'no auth'."""
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "  ")
+    with pytest.raises(SystemExit):
+        server.serve_main(["--", "true"])
+
+
 def test_serve_main_rejects_zero_max_sessions():
     with pytest.raises(SystemExit):
         server.serve_main(["--max-sessions", "0", "--", "true"])
@@ -1068,8 +1088,8 @@ def test_auth_wrong_token_returns_401(auth_gateway):
 )
 def test_auth_bearer_scheme_is_case_insensitive(auth_gateway, value):
     """#492: RFC 7235 Sec. 2.1 auth-scheme is case-insensitive and RFC 6750
-    Sec. 2.1 allows 1*SP before the token; trailing whitespace is not part of
-    the token."""
+    Sec. 2.1 allows 1*SP before the token. Trailing whitespace is covered by
+    test_bearer_token_parsing, since httpx will not send it."""
     url, _ = auth_gateway
     sid, _ = _init(url, headers={"Authorization": value.format(t=_TOKEN)})
     assert sid
@@ -1098,6 +1118,9 @@ def test_auth_non_bearer_values_stay_rejected(auth_gateway, value):
         # The stdlib keeps trailing whitespace; httpx refuses to send it, so
         # this case is checked here rather than over HTTP.
         ("Bearer tok \t", "tok"),
+        # 1*SP only: a tab in the separator is not bearer syntax.
+        ("Bearer \ttok", "\ttok"),
+        ("Bearer\ttok", None),
         ("Bearer ", None),
         ("Bearer", None),
         ("Bearertok", None),

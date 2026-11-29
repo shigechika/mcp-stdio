@@ -3506,7 +3506,9 @@ def _bearer_token(authorization: str | None) -> str | None:
     scheme, sep, rest = authorization.partition(" ")
     if not sep or scheme.lower() != "bearer":
         return None
-    token = rest.strip(" \t")
+    # Only SP separates scheme and token (RFC 6750 1*SP); a trailing SP or
+    # HTAB is HTTP field whitespace the stdlib parser left in place.
+    token = rest.lstrip(" ").rstrip(" \t")
     return token or None
 
 
@@ -8452,6 +8454,15 @@ def serve_main(argv: list[str]) -> None:
         auth_token = os.environ.get(_SERVE_TOKEN_ENV)
     if not auth_token:
         auth_token = None
+    elif auth_token != auth_token.strip(" \t"):
+        # _bearer_token drops the whitespace around a presented token (#492),
+        # so a configured token that keeps it (a stray space in an env file)
+        # could never match. Strip it once here, loudly; a token that is only
+        # whitespace is a configuration error, never "no auth".
+        auth_token = auth_token.strip(" \t")
+        if not auth_token:
+            parser.error(f"--auth-token / {_SERVE_TOKEN_ENV} is only whitespace")
+        log("warning: stripped whitespace around the static bearer token")
 
     # --- embedded OAuth AS setup ---
     oauth = None
