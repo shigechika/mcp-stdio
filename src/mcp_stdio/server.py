@@ -8164,7 +8164,8 @@ def serve_main(argv: list[str]) -> None:
         help=(
             "Require this static bearer token on MCP requests "
             f"(or set {_SERVE_TOKEN_ENV}; the env var is preferred since a flag "
-            "value is visible in `ps`). Omit for no authentication."
+            "value is visible in `ps`). Use ASCII, as RFC 6750 requires. Omit "
+            "for no authentication."
         ),
     )
     parser.add_argument(
@@ -8473,24 +8474,40 @@ def serve_main(argv: list[str]) -> None:
         auth_token = os.environ.get(_SERVE_TOKEN_ENV)
     if not auth_token:
         auth_token = None
-    elif auth_token != auth_token.strip(" \t"):
+    elif auth_token != auth_token.strip(" \t\r\n"):
         # _bearer_token drops the whitespace around a presented token (#492),
-        # so a configured token that keeps it (a stray space in an env file)
-        # could never match. Strip it once here, loudly; a token that is only
-        # whitespace is a configuration error, never "no auth".
-        auth_token = auth_token.strip(" \t")
+        # so a configured token that keeps it (a stray space in an env file,
+        # or the CR a CRLF env file leaves behind) could never match. Strip it
+        # once here, loudly; a token that is only whitespace is a
+        # configuration error, never "no auth".
+        auth_token = auth_token.strip(" \t\r\n")
         if not auth_token:
             parser.error(f"--auth-token / {_SERVE_TOKEN_ENV} is only whitespace")
         log("warning: stripped whitespace around the static bearer token")
-    if auth_token is not None and not auth_token.isascii():
-        # http.server decodes header values as ISO-8859-1, so a non-ASCII
-        # token sent as UTF-8 arrives as mojibake and could never match: every
-        # request would get 401 with no hint why (#498). RFC 6750's b64token
-        # is ASCII-only, so no compliant client can send one; refuse at start.
-        parser.error(
-            f"--auth-token / {_SERVE_TOKEN_ENV} must be ASCII "
-            "(RFC 6750 bearer tokens are ASCII-only)"
-        )
+    if auth_token is not None:
+        # Refuse only what can never match, so every token that works today
+        # still starts (#498). A control character cannot travel in a header
+        # value. http.server decodes header values as ISO-8859-1, so a
+        # character beyond it can never arrive intact. A Latin-1 character
+        # does match when the client sends ISO-8859-1 bytes (http.client and
+        # requests do), but not when it sends UTF-8; RFC 6750's b64token is
+        # ASCII-only, so say so instead of refusing.
+        if any(c < " " or c == "\x7f" for c in auth_token):
+            parser.error(
+                f"--auth-token / {_SERVE_TOKEN_ENV} must not contain control characters"
+            )
+        if any(ord(c) > 0xFF for c in auth_token):
+            parser.error(
+                f"--auth-token / {_SERVE_TOKEN_ENV} has characters beyond "
+                "ISO-8859-1, which can never match; use an ASCII token "
+                "(RFC 6750 bearer tokens are ASCII-only)"
+            )
+        if not auth_token.isascii():
+            log(
+                "warning: the static bearer token is not ASCII; it matches only "
+                "for clients that send ISO-8859-1 bytes (RFC 6750 bearer tokens "
+                "are ASCII-only)"
+            )
 
     # --- embedded OAuth AS setup ---
     oauth = None

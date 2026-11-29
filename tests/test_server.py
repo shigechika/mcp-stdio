@@ -712,10 +712,10 @@ def test_serve_main_rejects_whitespace_only_static_token(monkeypatch):
 
 
 @pytest.mark.parametrize("source", ["env", "flag"])
-def test_serve_main_rejects_non_ascii_static_token(monkeypatch, capsys, source):
-    """#498: a non-ASCII token could never match (http.server decodes header
-    values as ISO-8859-1), so serve refuses it at startup instead of
-    answering every request with 401."""
+def test_serve_main_rejects_token_beyond_latin1(monkeypatch, capsys, source):
+    """#498: http.server decodes header values as ISO-8859-1, so a character
+    beyond it can never arrive intact; serve refuses such a token at startup
+    instead of answering every request with 401."""
     monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
     argv = ["--", "true"]
     if source == "env":
@@ -725,11 +725,62 @@ def test_serve_main_rejects_non_ascii_static_token(monkeypatch, capsys, source):
         argv = ["--auth-token", "tōken", *argv]
     with pytest.raises(SystemExit):
         server.serve_main(argv)
-    assert "must be ASCII" in capsys.readouterr().err
+    assert "beyond ISO-8859-1" in capsys.readouterr().err
+
+
+def test_serve_main_rejects_control_character_in_token(monkeypatch, capsys):
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "to\x01ken")
+    with pytest.raises(SystemExit):
+        server.serve_main(["--", "true"])
+    assert "control characters" in capsys.readouterr().err
+
+
+def test_serve_main_strips_crlf_env_file_residue(monkeypatch):
+    """A CRLF env file leaves a trailing CR; it is stripped like a space."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tok\r")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "tok"
+
+
+def test_serve_main_keeps_a_latin1_token_with_a_warning(monkeypatch, capsys):
+    """#498 review: a Latin-1 token matches for clients that send ISO-8859-1
+    bytes, so it must keep starting; it only gets a warning."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "café")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "café"
+    assert "not ASCII" in capsys.readouterr().err
+
+
+def test_latin1_token_sent_as_latin1_bytes_matches(auth_latin1_gateway):
+    """The compatibility being kept: http.client sends a str header as
+    ISO-8859-1, and http.server decodes it back to the same str."""
+    import http.client
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(auth_latin1_gateway)
+    conn = http.client.HTTPConnection(parts.hostname, parts.port, timeout=10)
+    try:
+        conn.request(
+            "POST",
+            parts.path,
+            body=json.dumps({"jsonrpc": "2.0", "id": "init", "method": "initialize"}),
+            headers={"Authorization": "Bearer café"},
+        )
+        resp = conn.getresponse()
+        resp.read()
+    finally:
+        conn.close()
+    assert resp.status == 200
+    assert resp.getheader("mcp-session-id")
 
 
 def test_serve_main_accepts_ascii_punctuation_in_static_token(monkeypatch):
-    """Only non-ASCII is refused; ASCII outside b64token keeps working."""
+    """ASCII outside b64token keeps working."""
     captured = {}
     monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
     monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tok!en#1")
@@ -1077,6 +1128,23 @@ def auth_gateway():
     url = f"http://{host}:{port}/mcp"
     try:
         yield url, registry
+    finally:
+        httpd.shutdown()
+        registry.shutdown_all()
+        httpd.server_close()
+
+
+@pytest.fixture()
+def auth_latin1_gateway():
+    """A gateway whose static token is a Latin-1 (non-ASCII) string."""
+    httpd, registry = server.build_server(
+        _BACKEND, host="127.0.0.1", port=0, auth_token="café"
+    )
+    host, port = httpd.server_address[0], httpd.server_address[1]
+    t = threading.Thread(target=httpd.serve_forever, daemon=True)
+    t.start()
+    try:
+        yield f"http://{host}:{port}/mcp"
     finally:
         httpd.shutdown()
         registry.shutdown_all()

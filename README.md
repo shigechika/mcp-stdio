@@ -327,7 +327,8 @@ mcp-stdio --check http://127.0.0.1:8080/mcp
 - **Authentication is optional and layered:**
   - *No token* — the endpoint is open (run it behind a TLS-terminating proxy).
   - *Static token* (`--auth-token` / `MCP_STDIO_SERVE_TOKEN`) — acts as an OAuth
-    Resource Server: MCP requests require `Authorization: Bearer <token>`, and a
+    Resource Server: MCP requests require `Authorization: Bearer <token>` (an
+    ASCII token, as RFC 6750 requires), and a
     401 advertises [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) Protected
     Resource Metadata at `/.well-known/oauth-protected-resource`.
   - *Embedded OAuth AS* (`--enable-oauth`) — a minimal OAuth 2.1 Authorization

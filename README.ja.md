@@ -323,7 +323,8 @@ mcp-stdio --check http://127.0.0.1:8080/mcp
 - **認証は任意・段階的:**
   - *トークン無し* — エンドポイントは素通し（TLS 終端プロキシ背後で運用）。
   - *静的トークン*（`--auth-token` / `MCP_STDIO_SERVE_TOKEN`）— OAuth リソース
-    サーバとして `Authorization: Bearer <token>` を要求、401 で
+    サーバとして `Authorization: Bearer <token>` を要求（RFC 6750 のとおり
+    トークンは ASCII）、401 で
     [RFC 9728](https://www.rfc-editor.org/rfc/rfc9728) Protected Resource
     Metadata（`/.well-known/oauth-protected-resource`）を広告。
   - *埋め込み OAuth AS*（`--enable-oauth`）— 最小 OAuth 2.1 認可サーバ
