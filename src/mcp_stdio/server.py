@@ -2381,6 +2381,9 @@ class BackendProcess:
             stderr=None,  # inherit: backend logs flow to the gateway's stderr
             text=True,
             bufsize=1,
+            # MCP stdio is UTF-8; without this, Windows decodes the child's
+            # output with the ANSI code page (#491).
+            encoding="utf-8",
             errors="replace",
             env={**os.environ, **extra_env} if extra_env else None,
         )

@@ -221,6 +221,32 @@ def _enforce_lf_stdio() -> None:
 _enforce_lf_stdio()
 
 
+def _enforce_utf8_stdio() -> None:
+    """Pin the relay's stdin/stdout to UTF-8 (#491).
+
+    MCP's stdio transport is UTF-8, but Python 3.11-3.14 without UTF-8 mode
+    opens the standard streams with the locale encoding and strict errors:
+    one invalid byte on stdin raises ``UnicodeDecodeError`` in the stdin loop
+    and kills the relay, and Windows pipes use the ANSI code page. stdin gets
+    ``errors="replace"`` so a bad byte becomes U+FFFD in that one line instead
+    of a crash. stdout gets ``errors="backslashreplace"``: the only text UTF-8
+    cannot encode is a lone surrogate, and the escape it writes (``\\udXXX``)
+    is still a valid JSON string escape.
+
+    Called by the CLI right before ``run()`` / ``run_sse()``, not at import
+    time, so importing this module never re-encodes a host's streams. A
+    stream without ``reconfigure()`` (or one that refuses it) is left alone.
+    """
+    for stream, errors in ((sys.stdin, "replace"), (sys.stdout, "backslashreplace")):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(encoding="utf-8", errors=errors)
+        except (ValueError, OSError):
+            pass
+
+
 # Matches the userinfo of a URL: the ``//user:pass@`` between the scheme
 # separator and the host. Anchored on the literal ``://`` and a required
 # trailing ``@`` with a single non-backtracking ``[^/@\s]*`` in between, so it

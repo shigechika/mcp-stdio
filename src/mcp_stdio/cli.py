@@ -17,6 +17,7 @@ from .relay import (
     _ACCEPT_ENCODING_IDENTITY,
     _DEFAULT_MAX_MESSAGE_SIZE,
     _MAX_MESSAGE_SIZE_ATTR,
+    _enforce_utf8_stdio,
     check_connection,
     log,
     run,
@@ -1230,6 +1231,8 @@ def _main() -> None:
             "--transport sse (always the pre-Streamable-HTTP legacy transport)",
             file=sys.stderr,
         )
+    # The relay speaks UTF-8 JSON-RPC on stdin/stdout whatever the locale (#491).
+    _enforce_utf8_stdio()
     if args.transport == "sse":
         run_sse(
             url=args.url,

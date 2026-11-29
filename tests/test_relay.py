@@ -4,9 +4,13 @@ import base64
 import contextlib
 import copy
 import email.utils
+import io
 import json
+import os
 import queue
 import socket
+import subprocess
+import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
@@ -49,6 +53,7 @@ from mcp_stdio.relay import (
     _emit,
     _encode_mcp_name,
     _enforce_lf_stdio,
+    _enforce_utf8_stdio,
     _error_response,
     _escape_js_line_separators,
     _extract_cancel_id,
@@ -186,6 +191,70 @@ class TestWriteLine:
         assert all(w.endswith("\n") and w.count("\n") == 1 for w in out.writes)
         assert set(out.writes) == expected
         assert len(out.writes) == 2 * per_thread
+
+
+# --- _enforce_utf8_stdio ---
+
+
+class TestEnforceUtf8Stdio:
+    """#491: the relay's stdio is UTF-8 whatever the locale."""
+
+    def test_reconfigures_both_streams(self):
+        calls = []
+
+        class FakeStream:
+            def __init__(self, name):
+                self.name = name
+
+            def reconfigure(self, **kw):
+                calls.append((self.name, kw))
+
+        with (
+            patch("mcp_stdio.relay.sys.stdin", FakeStream("stdin")),
+            patch("mcp_stdio.relay.sys.stdout", FakeStream("stdout")),
+        ):
+            _enforce_utf8_stdio()
+        assert calls == [
+            ("stdin", {"encoding": "utf-8", "errors": "replace"}),
+            ("stdout", {"encoding": "utf-8", "errors": "backslashreplace"}),
+        ]
+
+    def test_stream_refusing_reconfigure_is_tolerated(self):
+        class Refusing:
+            def reconfigure(self, **kw):
+                raise io.UnsupportedOperation("not reconfigurable")
+
+        with (
+            patch("mcp_stdio.relay.sys.stdin", Refusing()),
+            patch("mcp_stdio.relay.sys.stdout", object()),
+        ):
+            _enforce_utf8_stdio()
+
+    def test_invalid_byte_and_non_ascii_survive_a_non_utf8_locale(self):
+        """End to end in a child whose standard streams start as strict ASCII
+        (a stand-in for a non-UTF-8 locale or a Windows code page): UTF-8
+        text round-trips, an invalid byte becomes U+FFFD, nothing crashes."""
+        script = (
+            "import sys\n"
+            "from mcp_stdio.relay import _enforce_utf8_stdio\n"
+            "_enforce_utf8_stdio()\n"
+            "for line in sys.stdin:\n"
+            "    sys.stdout.write(line)\n"
+        )
+        env = {**os.environ, "PYTHONIOENCODING": "ascii:strict", "PYTHONUTF8": "0"}
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            input='{"a":"é"}\n'.encode() + b"\xff\n" + b'{"b":1}\n',
+            capture_output=True,
+            env=env,
+            timeout=30,
+        )
+        assert proc.returncode == 0, proc.stderr
+        assert proc.stdout.replace(b"\r\n", b"\n").decode("utf-8").splitlines() == [
+            '{"a":"é"}',
+            "\ufffd",
+            '{"b":1}',
+        ]
 
 
 # --- _enforce_lf_stdio ---
