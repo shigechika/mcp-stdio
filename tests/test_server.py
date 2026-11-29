@@ -4050,6 +4050,79 @@ def test_token_store_firestore_family_revocation_siblings_not_resurrected(
     assert p2.validate_access_token(access1) is False
 
 
+def _authorize_only(prov):
+    """register -> authorize, returning (client_id, verifier, code) unspent."""
+    status, reg = prov.register(json.dumps({"redirect_uris": [_REDIRECT]}).encode())
+    assert status == 201, reg
+    cid = reg["client_id"]
+    verifier, challenge = client_oauth.generate_pkce()
+    out = prov.authorize(
+        {
+            "client_id": cid,
+            "response_type": "code",
+            "redirect_uri": _REDIRECT,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+        "alice",
+        "https://gw.example",
+    )
+    code = parse_qs(urlsplit(out["location"]).query)["code"][0]
+    return cid, verifier, code
+
+
+def _redeem(prov, cid, verifier, code):
+    return prov.token(
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": _REDIRECT,
+            "client_id": cid,
+            "code_verifier": verifier,
+        }
+    )
+
+
+def test_token_store_firestore_failed_redemption_does_not_resurrect_code(
+    fake_firestore,
+):
+    """#503: p1 spends a code whose redemption fails validation after p2 has
+    written the shared document. The persist merges, and the remote copy of
+    the code must not come back to p1 or to the document."""
+    ref = ("oauth-state", "doc")
+    p1 = _provider(firestore_ref=ref)
+    cid, verifier, code = _authorize_only(p1)
+    p2 = _provider(firestore_ref=ref)
+    _direct_flow(p2)  # moves the document's write_nonce past p1's
+
+    status, resp = _redeem(p1, cid, "x" * 43, code)  # wrong PKCE verifier
+    assert status == 400 and resp["error"] == "invalid_grant", resp
+    assert code not in fake_firestore[ref]["codes"]
+    status, resp = _redeem(p1, cid, verifier, code)
+    assert status == 400, resp
+    # The code never issued a token: a plain denial, not a revocation.
+    assert "revoked" not in resp["error_description"]
+
+
+def test_token_store_firestore_redeemed_code_not_resurrected_by_merge(
+    fake_firestore,
+):
+    """#503: a successful redemption after another instance's write leaves
+    the code tombstoned in the merged document, and a replay is denied."""
+    ref = ("oauth-state", "doc")
+    p1 = _provider(firestore_ref=ref)
+    cid, verifier, code = _authorize_only(p1)
+    p2 = _provider(firestore_ref=ref)
+    _direct_flow(p2)
+
+    status, tok = _redeem(p1, cid, verifier, code)
+    assert status == 200, tok
+    assert code not in fake_firestore[ref]["codes"]
+    assert fake_firestore[ref]["consumed_codes"][code]["family"] == code
+    status, resp = _redeem(p1, cid, verifier, code)
+    assert status == 400, resp
+
+
 def test_token_store_firestore_concurrent_writers_both_survive(fake_firestore):
     # Two instances start from the SAME empty document (a Cloud Run revision
     # overlap): neither has seen the other's writes yet.

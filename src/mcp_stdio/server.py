@@ -5631,7 +5631,20 @@ class _OAuthProvider:
             entry = self._codes.pop(code, None)
             replay_family: str | None = None
             replay_detected = False
-            if entry is None:
+            if entry is not None:
+                # Tombstone the code in the critical section that spends it
+                # (#503). The persist below may MERGE with a Firestore document
+                # another instance wrote since we last saw it, and the merge
+                # unions ``codes`` filtered only by tombstones: without one the
+                # remote copy of this code came straight back. ``family`` stays
+                # None until _issue() records the grant; a code that fails
+                # validation keeps None, so replaying it revokes nothing.
+                self._consumed_codes[code] = {
+                    "family": None,
+                    "consumed_at": now,
+                    "expires_at": now + self.refresh_ttl,
+                }
+            else:
                 # RFC 6749 Sec. 4.1.2: a code used more than once MUST be denied
                 # AND SHOULD revoke the tokens previously issued from it. A live
                 # tombstone (set on successful issuance below) marks a real
@@ -5640,9 +5653,12 @@ class _OAuthProvider:
                 # concurrent double-submit, so deny without revoking (falls
                 # through to the plain denial). A code that never issued a token
                 # (failed validation) leaves no tombstone — plain denial too.
+                # A tombstone without a family is a code that never issued a
+                # token (#503): nothing to revoke, so a plain denial.
                 tomb = self._consumed_codes.get(code)
                 if (
                     tomb is not None
+                    and tomb["family"] is not None
                     and tomb["expires_at"] >= now
                     and now - tomb["consumed_at"] > _REUSE_GRACE_SECS
                 ):
