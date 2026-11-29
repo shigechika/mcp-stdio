@@ -199,6 +199,21 @@ _MCP_UNSUPPORTED_PROTOCOL_VERSION = -32022
 # for duplication before anything reads them.
 _MODERN_ROUTING_HEADERS = ("MCP-Protocol-Version", "Mcp-Method", "Mcp-Name")
 
+
+def _field_value(headers: Any, name: str) -> str | None:
+    """Return header ``name`` without surrounding SP/HTAB, or None if absent.
+
+    RFC 9110 Sec. 5.5 excludes leading and trailing whitespace from a field
+    value, but ``http.client.parse_headers`` keeps the trailing part, so a
+    byte-for-byte comparison answered ``Mcp-Method: tools/call `` with
+    -32020 (#493, python-sdk#3763). A value whose real content has edge
+    whitespace always travels base64-sentinel-encoded (relay's
+    ``_encode_mcp_name``), so stripping never alters a compliant value.
+    """
+    value = headers.get(name)
+    return None if value is None else value.strip(" \t")
+
+
 # The listen filter's boolean fields, and the notification method each
 # one opts into. Mirrors relay's `_LISTEN_FORWARDED_NOTIFICATIONS` on the
 # other side of the wire. Spec: exactly these may ride the stream —
@@ -417,7 +432,7 @@ def _validate_modern(handler: Any, kind: str, msg: dict[str, Any], req_id: Any) 
     # stated reason (`mcp/shared/inbound.py`): "Presence is checked
     # explicitly: a null body version would otherwise slip the equality
     # check (None == None) and mask the absent header."
-    version_header = handler.headers.get("MCP-Protocol-Version")
+    version_header = _field_value(handler.headers, "MCP-Protocol-Version")
     if version_header is None or version_header != body_version:
         return _reject(
             "MCP-Protocol-Version header does not match the protocol version "
@@ -429,7 +444,7 @@ def _validate_modern(handler: Any, kind: str, msg: dict[str, Any], req_id: Any) 
     # sentinel is defined only for `Mcp-Name`/`Mcp-Param-{Name}` (the
     # "Server Validation" section names exactly those two), so decoding
     # here would accept an encoding no compliant client may send.
-    if handler.headers.get("Mcp-Method") != msg.get("method"):
+    if _field_value(handler.headers, "Mcp-Method") != msg.get("method"):
         return _reject(
             "Mcp-Method header does not match the request method",
             _MCP_HEADER_MISMATCH,
@@ -441,7 +456,7 @@ def _validate_modern(handler: Any, kind: str, msg: dict[str, Any], req_id: Any) 
     # needing a code of its own.
     name_value = _modern_name_bearing_value(msg)
     if name_value is not None:
-        if _decode_mcp_name(handler.headers.get("Mcp-Name")) != name_value:
+        if _decode_mcp_name(_field_value(handler.headers, "Mcp-Name")) != name_value:
             return _reject(
                 "Mcp-Name header does not match the corresponding request body value",
                 _MCP_HEADER_MISMATCH,
@@ -6082,10 +6097,10 @@ def _validate_claimless_routing_headers(
         values = handler.headers.get_all(header)
         if values is not None and len(values) > 1:
             return _reject(f"{header} header appears more than once")
-    method_header = handler.headers.get("Mcp-Method")
+    method_header = _field_value(handler.headers, "Mcp-Method")
     if method_header is not None and method_header != msg.get("method"):
         return _reject("Mcp-Method header does not match the request method")
-    name_header = handler.headers.get("Mcp-Name")
+    name_header = _field_value(handler.headers, "Mcp-Name")
     name_value = _modern_name_bearing_value(msg)
     if (
         name_header is not None

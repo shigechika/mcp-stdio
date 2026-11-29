@@ -407,6 +407,64 @@ class TestHeaderRungs:
         assert text.startswith("HTTP/1.1 400 "), text[:200]
         assert f'"code": {HEADER_MISMATCH}' in text, text[:400]
 
+    @staticmethod
+    def _raw_post(url: str, body: dict, headers: list[tuple[str, str]]):
+        """POST over a raw socket and return (status, json body).
+
+        httpx (h11) refuses to send a header value with trailing whitespace,
+        which is exactly what #493 needs, so the request is written by hand.
+        """
+        payload = json.dumps(body)
+        lines = [
+            "POST /mcp HTTP/1.1",
+            "Host: 127.0.0.1",
+            "Content-Type: application/json",
+            *(f"{k}: {v}" for k, v in headers),
+            f"Content-Length: {len(payload)}",
+        ]
+        request = ("\r\n".join(lines) + "\r\n\r\n" + payload).encode()
+        port = int(url.rsplit(":", 1)[1].split("/")[0])
+        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
+        try:
+            sock.sendall(request)
+            data = _read_http_response(sock)
+        finally:
+            sock.close()
+        head, _, raw = data.partition(b"\r\n\r\n")
+        return int(head.split(b" ", 2)[1]), json.loads(raw)
+
+    @pytest.mark.parametrize("pad", [" ", "\t", " \t "])
+    def test_trailing_whitespace_in_routing_headers_still_matches(self, gateway, pad):
+        """#493: RFC 9110 Sec. 5.5 excludes edge whitespace from a field
+        value, but the stdlib parser keeps the trailing part; the ladder must
+        not answer -32020 for it (python-sdk#3763, conformance sep-2243)."""
+        body = _modern_body("tools/call", params={"name": "echo"}, meta=_meta())
+        status, resp = self._raw_post(
+            gateway,
+            body,
+            [
+                ("MCP-Protocol-Version", MODERN_VERSION + pad),
+                ("Mcp-Method", "tools/call" + pad),
+                ("Mcp-Name", "echo" + pad),
+            ],
+        )
+        assert status == 200, resp
+        assert resp.get("error", {}).get("code") != HEADER_MISMATCH, resp
+
+    def test_trailing_whitespace_does_not_hide_a_real_mismatch(self, gateway):
+        body = _modern_body("tools/call", params={"name": "echo"}, meta=_meta())
+        status, resp = self._raw_post(
+            gateway,
+            body,
+            [
+                ("MCP-Protocol-Version", MODERN_VERSION),
+                ("Mcp-Method", "tools/call "),
+                ("Mcp-Name", "other "),
+            ],
+        )
+        assert status == 400
+        assert resp["error"]["code"] == HEADER_MISMATCH
+
     def test_decoded_name_disagrees_with_body(self, gateway):
         body = _modern_body("tools/call", params={"name": "echo"}, meta=_meta())
         headers = _modern_headers("tools/call", name=_encode_mcp_name("other"))
@@ -5951,6 +6009,22 @@ class TestClaimlessResourceRead:
         body = json.loads(json.dumps(_IOS_READ))
         body["params"]["_meta"] = {META_VERSION: MODERN_VERSION, META_CAPS: {}}
         _assert_rejected(_post(claimless_gateway, body), HEADER_MISMATCH, req_id=7)
+
+    def test_claimless_routing_headers_ignore_trailing_whitespace(
+        self, claimless_gateway
+    ):
+        """#493 on the claimless path: an optional routing header that agrees
+        with the body apart from trailing whitespace is not a mismatch."""
+        status, resp = TestHeaderRungs._raw_post(
+            claimless_gateway,
+            _IOS_READ,
+            [
+                ("Mcp-Method", "resources/read \t"),
+                ("Mcp-Name", "ui://widget/app.html "),
+            ],
+        )
+        assert status == 200, resp
+        assert resp["result"]["contents"][0]["uri"] == "ui://widget/app.html"
 
     def test_header_only_partial_claim_keeps_the_sessionless_400(
         self, claimless_gateway
