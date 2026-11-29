@@ -268,7 +268,9 @@ def _read_json_object_file(path: Path) -> dict[str, Any] | None:
     try:
         with f:
             data = json.loads(f.read())
-    except (json.JSONDecodeError, OSError):
+    # UnicodeDecodeError: bytes that are not UTF-8 are as unusable as corrupt
+    # JSON, and it is neither an OSError nor a JSONDecodeError (#506).
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -494,7 +496,7 @@ def _warn_unusable_store_once(detail: str) -> None:
         _warned_corrupt_store = True
         print(
             f"mcp-stdio: warning: token store {_STORE_FILE} {detail}; treating "
-            f"it as empty (cached tokens, if any, are unrecoverable and need "
+            f"it as empty (cached tokens, if any, cannot be read and need "
             f"re-auth). It is replaced on the next save.",
             file=sys.stderr,
         )
@@ -572,6 +574,14 @@ def _read_store(*, for_write: bool = False) -> dict[str, Any]:
                 pass  # best-effort tighten
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             text = f.read()
+    except UnicodeDecodeError:
+        # Bytes that are not UTF-8 cannot be read as a token store any more
+        # than corrupt JSON (handled below) can, so they get the same
+        # overwrite-safe empty store and one-time warning instead of crashing
+        # every load and save (#506). The file might still be recoverable by
+        # hand (re-encoded as UTF-8), so the warning does not claim otherwise.
+        _warn_unusable_store_once("is not valid UTF-8")
+        return {}
     except OSError as e:
         # Opened but the read itself failed — same trust problem as open failure.
         if for_write:
