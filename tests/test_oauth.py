@@ -8204,6 +8204,48 @@ class TestRefreshDurability:
         assert self._ensure() is None
         assert load_token(_DUR_URL) is not None
 
+    def test_html_200_is_transient(self, httpx_mock):
+        """#505: a captive portal or proxy answering 200 with an HTML page
+        says nothing about the grant, so the stored token is kept."""
+        from mcp_stdio.token_store import load_token
+
+        self._save_expired()
+        httpx_mock.add_response(
+            url=_DUR_TOKEN,
+            status_code=200,
+            text="<html><body>Sign in to the network</body></html>",
+            headers={"content-type": "text/html"},
+        )
+        assert self._ensure() is None
+        assert load_token(_DUR_URL) is not None
+
+    def test_scope_retry_skipped_after_an_html_200(self, httpx_mock):
+        """#505: no scope-less retry either, so the same refresh token is not
+        sent a second time."""
+        from mcp_stdio.token_store import load_token, save_token
+
+        save_token(
+            _DUR_URL,
+            TokenData(
+                access_token="at-old",
+                refresh_token="rt-old",
+                expires_at=time.time() - 10,
+                scope="api://app/.default",
+                client_id="cid",
+                token_endpoint=_DUR_TOKEN,
+                authorization_endpoint="https://auth.example.com/authorize",
+            ),
+        )
+        httpx_mock.add_response(
+            url=_DUR_TOKEN,
+            status_code=200,
+            text="<html></html>",
+            headers={"content-type": "text/html"},
+        )
+        assert self._ensure() is None
+        assert len(httpx_mock.get_requests()) == 1
+        assert load_token(_DUR_URL) is not None
+
     def test_scope_retry_skipped_after_a_transient_answer(self, httpx_mock):
         """A 503 is not the scope's fault: no scope-less retry, whose own
         (e.g. Entra AADSTS90009) answer would read as a dead grant."""
