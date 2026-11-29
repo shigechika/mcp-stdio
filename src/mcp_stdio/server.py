@@ -440,7 +440,8 @@ def _validate_modern(handler: Any, kind: str, msg: dict[str, Any], req_id: Any) 
             _MCP_HEADER_MISMATCH,
         )
 
-    # Rung 2b — `Mcp-Method` mirrors `method`, compared RAW. The base64
+    # Rung 2b — `Mcp-Method` mirrors `method`, compared as the trimmed field
+    # value (edge SP/HTAB dropped, #493) but never base64-decoded. The base64
     # sentinel is defined only for `Mcp-Name`/`Mcp-Param-{Name}` (the
     # "Server Validation" section names exactly those two), so decoding
     # here would accept an encoding no compliant client may send.

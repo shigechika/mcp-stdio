@@ -35,6 +35,7 @@ import hashlib
 import os
 import re
 import socket
+from urllib.parse import urlsplit
 import sys
 import threading
 import time
@@ -150,6 +151,44 @@ def _read_http_response(sock: socket.socket, timeout: float = 10.0) -> bytes:
             break
         body += chunk
     return head + b"\r\n\r\n" + body
+
+
+def _raw_http(
+    url: str,
+    headers: list[tuple[str, str]],
+    payload: str,
+    *,
+    encoding: str = "utf-8",
+) -> tuple[int, dict[str, str], bytes]:
+    """POST ``payload`` over a raw socket; return (status, headers, body).
+
+    For requests httpx (h11) will not send: a non-ASCII header value, or
+    one with trailing whitespace (#493). The path and host come from
+    ``url``; ``encoding`` is how the request text becomes bytes.
+    """
+    parts = urlsplit(url)
+    lines = [
+        f"POST {parts.path or '/'} HTTP/1.1",
+        f"Host: {parts.hostname}",
+        "Content-Type: application/json",
+        *(f"{k}: {v}" for k, v in headers),
+        f"Content-Length: {len(payload.encode(encoding))}",
+    ]
+    request = ("\r\n".join(lines) + "\r\n\r\n" + payload).encode(encoding)
+    sock = socket.create_connection((parts.hostname, parts.port), timeout=10)
+    try:
+        sock.sendall(request)
+        data = _read_http_response(sock)
+    finally:
+        sock.close()
+    assert data, "the server closed the connection without a response"
+    head, _, body = data.partition(b"\r\n\r\n")
+    status_line, *header_lines = head.decode("latin-1").split("\r\n")
+    response_headers = {}
+    for line in header_lines:
+        name, _, value = line.partition(":")
+        response_headers[name.strip().lower()] = value.strip()
+    return int(status_line.split(" ", 2)[1]), response_headers, body
 
 
 def _assert_rejected(resp: httpx.Response, code: int, req_id: object = 1) -> dict:
@@ -384,54 +423,28 @@ class TestHeaderRungs:
         body = json.dumps(
             _modern_body("tools/call", params={"name": "echo"}, meta=_meta())
         )
-        request = (
-            f"POST /mcp HTTP/1.1\r\n"
-            f"Host: 127.0.0.1\r\n"
-            f"Content-Type: application/json\r\n"
-            f"MCP-Protocol-Version: {MODERN_VERSION}\r\n"
-            f"Mcp-Method: tools/call\r\n"
-            f"Mcp-Name: =?base64?\xff?=\r\n"
-            f"Content-Length: {len(body)}\r\n\r\n{body}"
-        ).encode("latin-1")
-
-        port = int(gateway.rsplit(":", 1)[1].split("/")[0])
-        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
-        try:
-            sock.sendall(request)
-            data = _read_http_response(sock)
-        finally:
-            sock.close()
-
-        text = data.decode("utf-8", "replace")
-        assert text, "the handler died and answered nothing"
-        assert text.startswith("HTTP/1.1 400 "), text[:200]
+        # _raw_http asserts a non-empty answer: "the handler died and
+        # answered nothing" is exactly the regression this pins.
+        status, _, raw = _raw_http(
+            gateway,
+            [
+                ("MCP-Protocol-Version", MODERN_VERSION),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "=?base64?\xff?="),
+            ],
+            body,
+            encoding="latin-1",
+        )
+        text = raw.decode("utf-8", "replace")
+        assert status == 400, text[:200]
         assert f'"code": {HEADER_MISMATCH}' in text, text[:400]
 
     @staticmethod
     def _raw_post(url: str, body: dict, headers: list[tuple[str, str]]):
-        """POST over a raw socket and return (status, json body).
-
-        httpx (h11) refuses to send a header value with trailing whitespace,
-        which is exactly what #493 needs, so the request is written by hand.
-        """
-        payload = json.dumps(body)
-        lines = [
-            "POST /mcp HTTP/1.1",
-            "Host: 127.0.0.1",
-            "Content-Type: application/json",
-            *(f"{k}: {v}" for k, v in headers),
-            f"Content-Length: {len(payload)}",
-        ]
-        request = ("\r\n".join(lines) + "\r\n\r\n" + payload).encode()
-        port = int(url.rsplit(":", 1)[1].split("/")[0])
-        sock = socket.create_connection(("127.0.0.1", port), timeout=10)
-        try:
-            sock.sendall(request)
-            data = _read_http_response(sock)
-        finally:
-            sock.close()
-        head, _, raw = data.partition(b"\r\n\r\n")
-        return int(head.split(b" ", 2)[1]), json.loads(raw)
+        """POST a JSON-RPC body over a raw socket (#493: httpx refuses to
+        send trailing whitespace); return (status, headers, json body)."""
+        status, response_headers, raw = _raw_http(url, headers, json.dumps(body))
+        return status, response_headers, json.loads(raw)
 
     @pytest.mark.parametrize("pad", [" ", "\t", " \t "])
     def test_trailing_whitespace_in_routing_headers_still_matches(self, gateway, pad):
@@ -439,7 +452,7 @@ class TestHeaderRungs:
         value, but the stdlib parser keeps the trailing part; the ladder must
         not answer -32020 for it (python-sdk#3763, conformance sep-2243)."""
         body = _modern_body("tools/call", params={"name": "echo"}, meta=_meta())
-        status, resp = self._raw_post(
+        status, _, resp = self._raw_post(
             gateway,
             body,
             [
@@ -453,7 +466,7 @@ class TestHeaderRungs:
 
     def test_trailing_whitespace_does_not_hide_a_real_mismatch(self, gateway):
         body = _modern_body("tools/call", params={"name": "echo"}, meta=_meta())
-        status, resp = self._raw_post(
+        status, headers, resp = self._raw_post(
             gateway,
             body,
             [
@@ -464,6 +477,41 @@ class TestHeaderRungs:
         )
         assert status == 400
         assert resp["error"]["code"] == HEADER_MISMATCH
+        assert resp["id"] == 1
+        assert "mcp-session-id" not in headers
+
+    def test_unencoded_edge_whitespace_in_a_name_is_a_mismatch(self, gateway):
+        """A name whose real value has edge whitespace must travel
+        sentinel-encoded; sent raw, the header is trimmed and no longer
+        equals the body, so it is -32020 (intended since #493)."""
+        body = _modern_body("tools/call", params={"name": "echo "}, meta=_meta())
+        status, headers, resp = self._raw_post(
+            gateway,
+            body,
+            [
+                ("MCP-Protocol-Version", MODERN_VERSION),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", "echo "),
+            ],
+        )
+        assert status == 400
+        assert resp["error"]["code"] == HEADER_MISMATCH
+        assert resp["id"] == 1
+        assert "mcp-session-id" not in headers
+
+    def test_sentinel_encoded_edge_whitespace_in_a_name_matches(self, gateway):
+        name = "echo "
+        body = _modern_body("tools/call", params={"name": name}, meta=_meta())
+        status, _, resp = self._raw_post(
+            gateway,
+            body,
+            [
+                ("MCP-Protocol-Version", MODERN_VERSION),
+                ("Mcp-Method", "tools/call"),
+                ("Mcp-Name", _encode_mcp_name(name)),
+            ],
+        )
+        assert status == 200, resp
 
     def test_decoded_name_disagrees_with_body(self, gateway):
         body = _modern_body("tools/call", params={"name": "echo"}, meta=_meta())
@@ -6015,7 +6063,7 @@ class TestClaimlessResourceRead:
     ):
         """#493 on the claimless path: an optional routing header that agrees
         with the body apart from trailing whitespace is not a mismatch."""
-        status, resp = TestHeaderRungs._raw_post(
+        status, _, resp = TestHeaderRungs._raw_post(
             claimless_gateway,
             _IOS_READ,
             [
