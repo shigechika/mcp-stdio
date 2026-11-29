@@ -4124,6 +4124,137 @@ def test_token_store_firestore_family_revocation_siblings_not_resurrected(
     assert p2.validate_access_token(access1) is False
 
 
+def _authorize_only(prov):
+    """register -> authorize, returning (client_id, verifier, code) unspent."""
+    status, reg = prov.register(json.dumps({"redirect_uris": [_REDIRECT]}).encode())
+    assert status == 201, reg
+    cid = reg["client_id"]
+    verifier, challenge = client_oauth.generate_pkce()
+    out = prov.authorize(
+        {
+            "client_id": cid,
+            "response_type": "code",
+            "redirect_uri": _REDIRECT,
+            "code_challenge": challenge,
+            "code_challenge_method": "S256",
+        },
+        "alice",
+        "https://gw.example",
+    )
+    code = parse_qs(urlsplit(out["location"]).query)["code"][0]
+    return cid, verifier, code
+
+
+def _redeem(prov, cid, verifier, code):
+    return prov.token(
+        {
+            "grant_type": "authorization_code",
+            "code": code,
+            "redirect_uri": _REDIRECT,
+            "client_id": cid,
+            "code_verifier": verifier,
+        }
+    )
+
+
+def test_token_store_firestore_failed_redemption_does_not_resurrect_code(
+    fake_firestore,
+):
+    """#503: p1 spends a code whose redemption fails validation after p2 has
+    written the shared document. The persist merges, and the remote copy of
+    the code must not come back to p1 or to the document."""
+    ref = ("oauth-state", "doc")
+    clock = [1000.0]
+    p1 = _provider(firestore_ref=ref, now=lambda: clock[0])
+    cid, verifier, code = _authorize_only(p1)
+    p2 = _provider(firestore_ref=ref, now=lambda: clock[0])
+    _direct_flow(p2)  # moves the document's write_nonce past p1's
+
+    status, resp = _redeem(p1, cid, "x" * 43, code)  # wrong PKCE verifier
+    assert status == 400 and resp["error"] == "invalid_grant", resp
+    assert code not in fake_firestore[ref]["codes"]
+    # Past the grace window, so only the missing family keeps this replay
+    # from being treated as a theft signal.
+    clock[0] += server._REUSE_GRACE_SECS + 5
+    status, resp = _redeem(p1, cid, verifier, code)
+    assert status == 400, resp
+    # The code never issued a token: a plain denial, not a revocation.
+    assert "revoked" not in resp["error_description"]
+
+
+def test_token_store_firestore_redeemed_code_not_resurrected_by_merge(
+    fake_firestore,
+):
+    """#503: a successful redemption after another instance's write leaves
+    the code tombstoned in the merged document, and a replay is denied."""
+    ref = ("oauth-state", "doc")
+    p1 = _provider(firestore_ref=ref)
+    cid, verifier, code = _authorize_only(p1)
+    p2 = _provider(firestore_ref=ref)
+    _direct_flow(p2)
+
+    status, tok = _redeem(p1, cid, verifier, code)
+    assert status == 200, tok
+    assert code not in fake_firestore[ref]["codes"]
+    assert fake_firestore[ref]["consumed_codes"][code]["family"] == code
+    status, resp = _redeem(p1, cid, verifier, code)
+    assert status == 400, resp
+
+
+def test_failed_redemptions_keep_code_tombstones_within_cap(monkeypatch):
+    """#503 review: a failed redemption returns before _issue(), so the new
+    tombstone path must enforce the store cap itself."""
+    monkeypatch.setattr(server, "_STORE_CAP", 3)
+    prov = _provider()
+    for _ in range(6):
+        cid, _, code = _authorize_only(prov)
+        status, _ = _redeem(prov, cid, "x" * 43, code)
+        assert status == 400
+    assert len(prov._consumed_codes) <= 3
+
+
+def test_failed_redemption_does_not_evict_a_grant_tombstone(monkeypatch):
+    """#508 review: with the tombstone store full, a failed exchange makes
+    room from family-less markers, never from a tombstone that would let a
+    later replay revoke a live grant."""
+    monkeypatch.setattr(server, "_STORE_CAP", 3)
+    clock = [1000.0]
+    prov = _provider(now=lambda: clock[0])
+    cid, verifier, code = _authorize_only(prov)
+    status, tok = _redeem(prov, cid, verifier, code)
+    assert status == 200, tok
+    for _ in range(4):
+        clock[0] += 1
+        fcid, _, fcode = _authorize_only(prov)
+        status, _ = _redeem(prov, fcid, "x" * 43, fcode)
+        assert status == 400
+    assert prov._consumed_codes[code]["family"] == code
+    clock[0] += server._REUSE_GRACE_SECS + 5
+    status, resp = _redeem(prov, cid, verifier, code)
+    assert status == 400 and "revoked" in resp["error_description"], resp
+    assert prov.validate_access_token(tok["access_token"]) is False
+
+
+def test_merge_keeps_the_family_bearing_code_tombstone():
+    """#503 review: a stale instance's family-less tombstone for a code that
+    another instance already redeemed must not erase the grant family the
+    remote tombstone records, or a later replay could not revoke it."""
+    remote = {
+        "version": server._STATE_VERSION,
+        "consumed_codes": {
+            "c1": {"family": "c1", "consumed_at": 1.0, "expires_at": 9.0}
+        },
+    }
+    local = {
+        "version": server._STATE_VERSION,
+        "consumed_codes": {
+            "c1": {"family": None, "consumed_at": 2.0, "expires_at": 9.0}
+        },
+    }
+    merged = server._merge_oauth_snapshots(remote, local)
+    assert merged["consumed_codes"]["c1"]["family"] == "c1"
+
+
 def test_token_store_firestore_concurrent_writers_both_survive(fake_firestore):
     # Two instances start from the SAME empty document (a Cloud Run revision
     # overlap): neither has seen the other's writes yet.
