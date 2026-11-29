@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.46.4](https://github.com/shigechika/mcp-stdio/compare/v0.46.3...v0.46.4) (2026-11-29)
+
+
+### Bug Fixes
+
+* **oauth:** keep the refresh token when the token endpoint answers 200 with HTML ([#510](https://github.com/shigechika/mcp-stdio/issues/510)) ([56fd58f](https://github.com/shigechika/mcp-stdio/commit/56fd58fa2b23225e665020402637d24c0b2069a6)), closes [#505](https://github.com/shigechika/mcp-stdio/issues/505)
+* **serve:** mint a refreshed token pair in the rotation's critical section ([#512](https://github.com/shigechika/mcp-stdio/issues/512)) ([86d1d49](https://github.com/shigechika/mcp-stdio/commit/86d1d49295d38b613f7029e8bab6174620536655)), closes [#507](https://github.com/shigechika/mcp-stdio/issues/507)
+* **serve:** refuse --trusted-user-header without --enable-oauth ([#509](https://github.com/shigechika/mcp-stdio/issues/509)) ([3515731](https://github.com/shigechika/mcp-stdio/commit/35157312d2681eff7c379bd41dd0d697dcdbe337))
+* **serve:** tombstone an authorization code when it is spent ([#508](https://github.com/shigechika/mcp-stdio/issues/508)) ([f3d49b4](https://github.com/shigechika/mcp-stdio/commit/f3d49b4f07933bcaa0780bf276b075177e0260b6))
+* **token_store:** treat a tokens.json that is not UTF-8 like corrupt JSON ([#511](https://github.com/shigechika/mcp-stdio/issues/511)) ([c9420d3](https://github.com/shigechika/mcp-stdio/commit/c9420d3a76ad5b2581255231373d275968d613de))
+
 ## [0.46.3](https://github.com/shigechika/mcp-stdio/compare/v0.46.2...v0.46.3) (2026-11-29)
 
 
