@@ -8482,6 +8482,15 @@ def serve_main(argv: list[str]) -> None:
         if not auth_token:
             parser.error(f"--auth-token / {_SERVE_TOKEN_ENV} is only whitespace")
         log("warning: stripped whitespace around the static bearer token")
+    if auth_token is not None and not auth_token.isascii():
+        # http.server decodes header values as ISO-8859-1, so a non-ASCII
+        # token sent as UTF-8 arrives as mojibake and could never match: every
+        # request would get 401 with no hint why (#498). RFC 6750's b64token
+        # is ASCII-only, so no compliant client can send one; refuse at start.
+        parser.error(
+            f"--auth-token / {_SERVE_TOKEN_ENV} must be ASCII "
+            "(RFC 6750 bearer tokens are ASCII-only)"
+        )
 
     # --- embedded OAuth AS setup ---
     oauth = None

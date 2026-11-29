@@ -711,6 +711,32 @@ def test_serve_main_rejects_whitespace_only_static_token(monkeypatch):
         server.serve_main(["--", "true"])
 
 
+@pytest.mark.parametrize("source", ["env", "flag"])
+def test_serve_main_rejects_non_ascii_static_token(monkeypatch, capsys, source):
+    """#498: a non-ASCII token could never match (http.server decodes header
+    values as ISO-8859-1), so serve refuses it at startup instead of
+    answering every request with 401."""
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
+    argv = ["--", "true"]
+    if source == "env":
+        monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tōken")
+    else:
+        monkeypatch.delenv("MCP_STDIO_SERVE_TOKEN", raising=False)
+        argv = ["--auth-token", "tōken", *argv]
+    with pytest.raises(SystemExit):
+        server.serve_main(argv)
+    assert "must be ASCII" in capsys.readouterr().err
+
+
+def test_serve_main_accepts_ascii_punctuation_in_static_token(monkeypatch):
+    """Only non-ASCII is refused; ASCII outside b64token keeps working."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", "tok!en#1")
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == "tok!en#1"
+
+
 def test_serve_main_rejects_zero_max_sessions():
     with pytest.raises(SystemExit):
         server.serve_main(["--max-sessions", "0", "--", "true"])
