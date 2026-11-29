@@ -2818,8 +2818,12 @@ class TestCallbackServer:
             # Let the server accept the idle socket first, so the callback
             # really queues behind it.
             time.sleep(0.1)
+            # trust_env=False: a runner's HTTP(S)_PROXY must not route this
+            # loopback request elsewhere.
             resp = httpx.get(
-                f"http://127.0.0.1:{port}/callback?code=c1&state=s1", timeout=5
+                f"http://127.0.0.1:{port}/callback?code=c1&state=s1",
+                timeout=5,
+                trust_env=False,
             )
             assert resp.status_code == 200
             assert cb_result.auth_code == "c1"

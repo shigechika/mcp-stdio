@@ -1098,8 +1098,13 @@ class CallbackResult:
 # would otherwise park the only thread in readline() and the real /callback
 # would queue behind it until --oauth-timeout. A browser sends its request as
 # soon as it connects, and one that reuses a timed-out socket retries the
-# idempotent GET on a new connection, so a few seconds is enough.
-_CALLBACK_READ_TIMEOUT = 5.0
+# idempotent GET on a new connection, so a short value is enough; idle
+# sockets are still drained one at a time, so N of them delay the callback
+# by up to N times this. It bounds each socket read, not the whole request:
+# a local process trickling bytes could still hold the thread, which is out
+# of scope here (a local process can disrupt the flow in other ways, and the
+# state check keeps it from completing it).
+_CALLBACK_READ_TIMEOUT = 2.0
 
 
 def _make_callback_handler(
