@@ -8550,7 +8550,8 @@ def serve_main(argv: list[str]) -> None:
         firestore_ref = (parts[0], parts[1])
     if args.trusted_user_header is not None:
         # Without --enable-oauth nothing reads the header, so an operator who
-        # forgot the flag would get an open gateway instead of an error (#504).
+        # forgot the flag would have it silently ignored -- and, with no
+        # --auth-token either, get an open gateway instead of an error (#504).
         if not args.enable_oauth:
             parser.error("--trusted-user-header requires --enable-oauth")
         # RFC 9110 Sec. 5.1: a field name is a non-empty token.
