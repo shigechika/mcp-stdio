@@ -8551,7 +8551,8 @@ def serve_main(argv: list[str]) -> None:
     if args.trusted_user_header is not None:
         # Without --enable-oauth nothing reads the header, so an operator who
         # forgot the flag would have it silently ignored -- and, with no
-        # --auth-token either, get an open gateway instead of an error (#504).
+        # static token configured (--auth-token or MCP_STDIO_SERVE_TOKEN),
+        # get an open gateway instead of an error (#504).
         if not args.enable_oauth:
             parser.error("--trusted-user-header requires --enable-oauth")
         # RFC 9110 Sec. 5.1: a field name is a non-empty token.
