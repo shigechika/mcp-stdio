@@ -6350,28 +6350,25 @@ class TestCheckConnectionSse:
         '"capabilities":{"tools":{}}}}'
     )
 
-    def test_sse_handshake_success(self, httpx_mock):
-        """endpoint event → POST initialize → response on the stream → True.
+    def _mock_gated_sse(
+        self, httpx_mock, before, after, post_url="https://example.com/messages"
+    ):
+        """Mock the GET stream and the endpoint POST so ``after`` is held back
+        until the POST has been observed (#478, same class as #300/#301).
 
-        The GET stream holds the INIT_RESULT event until the endpoint POST has
-        been observed, so the mocked POST is deterministically requested before
-        check_connection returns and closes the client. Without this, the reader
-        thread could reach INIT_RESULT and return before the background POST
-        thread's request landed — leaving the POST 'mocked but not requested'
-        and `len(posts) == 1` failing (a thread-scheduling race that surfaced
-        reliably on the Python 3.14 runner; same class as #300/#301). Legacy SSE
-        delivers POST responses on the stream, not in the POST body."""
+        ``check_connection`` reads the stream on the main thread and POSTs
+        initialize from a helper thread. If the stream yields the reply right
+        after the endpoint event, a slow runner can read it and return before
+        the POST lands, leaving the POST mock 'mocked but not requested' (a
+        pytest_httpx teardown error). If the POST is not seen within the
+        timeout, ``after`` is never yielded, so the test fails deterministically
+        instead of racing."""
         post_attempted = threading.Event()
 
         def sse_gen():
-            yield b"event: endpoint\ndata: /messages?sid=xyz\n\n"
-            # Release the result ONLY once the POST has actually been observed.
-            # If it is somehow not seen within the timeout, do not yield the
-            # result — let the stream end so check_connection returns False and
-            # the test fails deterministically, rather than yielding INIT_RESULT
-            # early and reintroducing the race this guard exists to remove.
+            yield from before
             if post_attempted.wait(timeout=3):
-                yield f"event: message\ndata: {self._INIT_RESULT}\n\n".encode()
+                yield from after
 
         httpx_mock.add_response(
             url=self.SSE_URL,
@@ -6384,8 +6381,27 @@ class TestCheckConnectionSse:
             post_attempted.set()
             return httpx.Response(status_code=202)
 
-        httpx_mock.add_callback(
-            on_post, url="https://example.com/messages?sid=xyz", method="POST"
+        httpx_mock.add_callback(on_post, url=post_url, method="POST")
+
+    def _init_event(self):
+        return f"event: message\ndata: {self._INIT_RESULT}\n\n".encode()
+
+    def test_sse_handshake_success(self, httpx_mock):
+        """endpoint event → POST initialize → response on the stream → True.
+
+        The GET stream holds the INIT_RESULT event until the endpoint POST has
+        been observed, so the mocked POST is deterministically requested before
+        check_connection returns and closes the client. Without this, the reader
+        thread could reach INIT_RESULT and return before the background POST
+        thread's request landed — leaving the POST 'mocked but not requested'
+        and `len(posts) == 1` failing (a thread-scheduling race that surfaced
+        reliably on the Python 3.14 runner; same class as #300/#301). Legacy SSE
+        delivers POST responses on the stream, not in the POST body."""
+        self._mock_gated_sse(
+            httpx_mock,
+            [b"event: endpoint\ndata: /messages?sid=xyz\n\n"],
+            [self._init_event()],
+            post_url="https://example.com/messages?sid=xyz",
         )
 
         assert (
@@ -6399,19 +6415,14 @@ class TestCheckConnectionSse:
 
     def test_sse_reports_server_info(self, httpx_mock, capsys):
         """serverInfo / capabilities from the streamed response reach the log."""
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream(
-                [
-                    b"event: endpoint\ndata: /messages\n\n",
-                    f"event: message\ndata: {self._INIT_RESULT}\n\n".encode(),
-                ]
-            ),
-            headers={"content-type": "text/event-stream"},
-        )
-        httpx_mock.add_response(
-            url="https://example.com/messages", method="POST", status_code=202
+        self._mock_gated_sse(
+            httpx_mock,
+            [
+                b"event: endpoint\ndata: /messages\n\n",
+            ],
+            [
+                self._init_event(),
+            ],
         )
         assert (
             check_connection(self.SSE_URL, dict(self.HEADERS), transport="sse") is True
@@ -6424,20 +6435,15 @@ class TestCheckConnectionSse:
         """: a non-JSON message arriving AFTER the endpoint event must
         be skipped (the json.JSONDecodeError continue) and the probe keeps reading
         until the real initialize result — still returns True."""
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream(
-                [
-                    b"event: endpoint\ndata: /messages\n\n",
-                    b"event: message\ndata: not-json-at-all\n\n",
-                    f"event: message\ndata: {self._INIT_RESULT}\n\n".encode(),
-                ]
-            ),
-            headers={"content-type": "text/event-stream"},
-        )
-        httpx_mock.add_response(
-            url="https://example.com/messages", method="POST", status_code=202
+        self._mock_gated_sse(
+            httpx_mock,
+            [
+                b"event: endpoint\ndata: /messages\n\n",
+            ],
+            [
+                b"event: message\ndata: not-json-at-all\n\n",
+                self._init_event(),
+            ],
         )
         assert (
             check_connection(self.SSE_URL, dict(self.HEADERS), transport="sse") is True
@@ -6475,19 +6481,14 @@ class TestCheckConnectionSse:
     def test_sse_mcp_error_returns_false(self, httpx_mock):
         """A JSON-RPC error delivered on the stream → False."""
         err_body = '{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"boom"}}'
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream(
-                [
-                    b"event: endpoint\ndata: /messages\n\n",
-                    f"event: message\ndata: {err_body}\n\n".encode(),
-                ]
-            ),
-            headers={"content-type": "text/event-stream"},
-        )
-        httpx_mock.add_response(
-            url="https://example.com/messages", method="POST", status_code=202
+        self._mock_gated_sse(
+            httpx_mock,
+            [
+                b"event: endpoint\ndata: /messages\n\n",
+            ],
+            [
+                f"event: message\ndata: {err_body}\n\n".encode(),
+            ],
         )
         assert (
             check_connection(self.SSE_URL, dict(self.HEADERS), transport="sse") is False
@@ -6502,26 +6503,9 @@ class TestCheckConnectionSse:
         POST mock 'mocked but not requested' — a flaky pytest_httpx teardown
         error (it intermittently failed CI on ubuntu 3.11). The probe still
         returns False because no initialize response ever arrives."""
-        post_attempted = threading.Event()
-
-        def sse_gen():
-            yield b"event: endpoint\ndata: /messages\n\n"
-            # Hold the stream open until the POST is in flight, then EOF with no
-            # initialize response so the probe reports 'stream ended' → False.
-            post_attempted.wait(timeout=3)
-
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream(sse_gen()),
-            headers={"content-type": "text/event-stream"},
-        )
-
-        def on_post(request: httpx.Request) -> httpx.Response:
-            post_attempted.set()
-            return httpx.Response(status_code=202)
-
-        httpx_mock.add_callback(on_post, url="https://example.com/messages")
+        # Hold the stream open until the POST is in flight, then EOF with no
+        # initialize response so the probe reports 'stream ended' → False.
+        self._mock_gated_sse(httpx_mock, [b"event: endpoint\ndata: /messages\n\n"], [])
         assert (
             check_connection(self.SSE_URL, dict(self.HEADERS), transport="sse") is False
         )
@@ -6616,28 +6600,16 @@ class TestCheckConnectionSse:
         background POST thread's request landed, leaving the POST mock
         'mocked but not requested' — a flaky pytest_httpx teardown error
         (intermittently failed CI on windows-latest, see issue #300)."""
-        post_attempted = threading.Event()
         notif = '{"jsonrpc":"2.0","method":"notifications/message","params":{}}'
-
-        def sse_gen():
-            yield b"event: endpoint\ndata: /messages\n\n"
-            yield f"event: message\ndata: {notif}\n\n".encode()
-            post_attempted.wait(timeout=3)
-            yield f"event: message\ndata: {self._INIT_RESULT}\n\n".encode()
-
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream(sse_gen()),
-            headers={"content-type": "text/event-stream"},
-        )
-
-        def on_post(request: httpx.Request) -> httpx.Response:
-            post_attempted.set()
-            return httpx.Response(status_code=202)
-
-        httpx_mock.add_callback(
-            on_post, url="https://example.com/messages", method="POST"
+        self._mock_gated_sse(
+            httpx_mock,
+            [
+                b"event: endpoint\ndata: /messages\n\n",
+                f"event: message\ndata: {notif}\n\n".encode(),
+            ],
+            [
+                self._init_event(),
+            ],
         )
 
         assert (
@@ -6649,20 +6621,15 @@ class TestCheckConnectionSse:
         be ignored (no POST can target an unknown endpoint yet); the probe POSTs
         only after the endpoint and still completes on the real result."""
         early = '{"jsonrpc":"2.0","method":"notifications/message","params":{}}'
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream(
-                [
-                    f"event: message\ndata: {early}\n\n".encode(),  # before endpoint
-                    b"event: endpoint\ndata: /messages\n\n",
-                    f"event: message\ndata: {self._INIT_RESULT}\n\n".encode(),
-                ]
-            ),
-            headers={"content-type": "text/event-stream"},
-        )
-        httpx_mock.add_response(
-            url="https://example.com/messages", method="POST", status_code=202
+        self._mock_gated_sse(
+            httpx_mock,
+            [
+                f"event: message\ndata: {early}\n\n".encode(),  # before endpoint
+                b"event: endpoint\ndata: /messages\n\n",
+            ],
+            [
+                self._init_event(),
+            ],
         )
         assert (
             check_connection(self.SSE_URL, dict(self.HEADERS), transport="sse") is True
@@ -6680,15 +6647,7 @@ class TestCheckConnectionSse:
         endpoint_event = b"event: endpoint\ndata: /messages\n\n"
         init_event = f"event: message\ndata: {self._INIT_RESULT}\n\n".encode()
         assert len(endpoint_event) < 40 < len(endpoint_event) + len(init_event)
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream([endpoint_event, init_event]),
-            headers={"content-type": "text/event-stream"},
-        )
-        httpx_mock.add_response(
-            url="https://example.com/messages", method="POST", status_code=202
-        )
+        self._mock_gated_sse(httpx_mock, [endpoint_event], [init_event])
         assert (
             check_connection(
                 self.SSE_URL,
@@ -6702,19 +6661,14 @@ class TestCheckConnectionSse:
     def test_check_sse_sends_accept_encoding_identity(self, httpx_mock):
         """#417 review R1F2: the SSE handshake's GET stream also asks the
         server not to compress."""
-        httpx_mock.add_response(
-            url=self.SSE_URL,
-            method="GET",
-            stream=IteratorStream(
-                [
-                    b"event: endpoint\ndata: /messages\n\n",
-                    f"event: message\ndata: {self._INIT_RESULT}\n\n".encode(),
-                ]
-            ),
-            headers={"content-type": "text/event-stream"},
-        )
-        httpx_mock.add_response(
-            url="https://example.com/messages", method="POST", status_code=202
+        self._mock_gated_sse(
+            httpx_mock,
+            [
+                b"event: endpoint\ndata: /messages\n\n",
+            ],
+            [
+                self._init_event(),
+            ],
         )
         check_connection(self.SSE_URL, dict(self.HEADERS), transport="sse")
         gets = [r for r in httpx_mock.get_requests() if r.method == "GET"]
