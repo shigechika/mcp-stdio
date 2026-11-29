@@ -728,14 +728,30 @@ def test_serve_main_rejects_token_beyond_latin1(monkeypatch, capsys, source):
     assert "beyond ISO-8859-1" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("token", ["to\x01ken", "to\x7fken", "to\nken", "to\rken"])
-def test_serve_main_rejects_control_character_in_token(monkeypatch, capsys, token):
-    """A control character inside the token (DEL, and CR/LF that are not at
-    an edge) cannot travel in a header value, so it can never match."""
+@pytest.mark.parametrize("token", ["to\nken", "to\rken", "to\r\n ken"])
+def test_serve_main_rejects_cr_or_lf_in_token(monkeypatch, capsys, token):
+    """CR or LF that is not at an edge cannot travel inside one field line
+    (bare, it ends the line; folded, RFC 9112 Sec. 5.2 forbids it), so it
+    can never match."""
     monkeypatch.setattr(server, "serve", lambda *a, **kw: None)
     monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", token)
     with pytest.raises(SystemExit):
         server.serve_main(["--", "true"])
+    assert "must not contain CR or LF" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("token", ["to\x01ken", "to\x7fken"])
+def test_serve_main_keeps_a_control_character_token_with_a_warning(
+    monkeypatch, capsys, token
+):
+    """#501 review: http.client sends DEL and C0 controls and http.server
+    keeps them, so such a token matches today; it keeps starting with a
+    warning."""
+    captured = {}
+    monkeypatch.setattr(server, "serve", lambda *a, **kw: captured.update(kw))
+    monkeypatch.setenv("MCP_STDIO_SERVE_TOKEN", token)
+    server.serve_main(["--", "true"])
+    assert captured["auth_token"] == token
     assert "control characters" in capsys.readouterr().err
 
 
