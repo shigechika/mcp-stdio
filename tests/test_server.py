@@ -2389,6 +2389,24 @@ def test_serve_main_dev_user_requires_oauth():
         server.serve_main(["--dev-user", "x", "--", "true"])
 
 
+def test_serve_main_trusted_user_header_requires_oauth(capsys):
+    """#504: without --enable-oauth nothing reads the header, so the flag
+    must be refused rather than leave the gateway open."""
+    with pytest.raises(SystemExit):
+        server.serve_main(["--trusted-user-header", "X-Forwarded-User", "--", "true"])
+    assert "--trusted-user-header requires --enable-oauth" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("name", ["", "X User", "X:User", "X\tUser", "X\u00e9"])
+def test_serve_main_trusted_user_header_must_be_a_token(capsys, name):
+    """#504: an empty or non-token name is refused (RFC 9110 Sec. 5.1)."""
+    with pytest.raises(SystemExit):
+        server.serve_main(
+            ["--enable-oauth", "--trusted-user-header", name, "--", "true"]
+        )
+    assert "must be a valid header name" in capsys.readouterr().err
+
+
 def test_serve_main_bad_public_url():
     with pytest.raises(SystemExit):
         server.serve_main(
