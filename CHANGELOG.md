@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.2](https://github.com/shigechika/mcp-stdio/compare/v0.46.1...v0.46.2) (2026-11-29)
+
+
+### Bug Fixes
+
+* pin the relay's stdio and the serve child's pipes to UTF-8 ([#495](https://github.com/shigechika/mcp-stdio/issues/495)) ([cae3bf2](https://github.com/shigechika/mcp-stdio/commit/cae3bf2f23336c043cc8ab825e0433d7735b8657))
+* **serve:** ignore edge whitespace in the modern routing headers ([#497](https://github.com/shigechika/mcp-stdio/issues/497)) ([65e0f28](https://github.com/shigechika/mcp-stdio/commit/65e0f28fad40ef85716411e30c2dcc568098d7a3))
+* **serve:** match the Bearer auth-scheme case-insensitively ([#496](https://github.com/shigechika/mcp-stdio/issues/496)) ([9a928a9](https://github.com/shigechika/mcp-stdio/commit/9a928a989f57155f7b2ae5dd983a14a00eb032ee))
+
 ## [0.46.1](https://github.com/shigechika/mcp-stdio/compare/v0.46.0...v0.46.1) (2026-11-29)
 
 
