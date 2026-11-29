@@ -1251,6 +1251,14 @@ class OAuthTokenError(RuntimeError):
         self.status = status
 
 
+class _UndecodableTokenResponse(RuntimeError):
+    """A 2xx token response whose body is neither JSON nor form-encoded.
+
+    Typically an HTML page from a captive portal or a proxy in the way, so it
+    says nothing about the grant: the refresh path keeps the token (#505).
+    """
+
+
 def _token_error(body: dict[str, Any], status: int | None = None) -> OAuthTokenError:
     desc = body.get("error_description", body["error"])
     return OAuthTokenError(
@@ -1325,7 +1333,7 @@ def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:
         result = resp.json()
     except ValueError as exc:  # json.JSONDecodeError is a ValueError subclass
         ct = resp.headers.get("content-type", "<none>")
-        raise RuntimeError(
+        raise _UndecodableTokenResponse(
             f"token endpoint returned a non-JSON, non-form-urlencoded body "
             f"(content-type {ct!r})"
         ) from exc
@@ -1623,10 +1631,15 @@ def _refresh_error_is_dead(e: Exception) -> bool:
     Only the plainly transient cases keep the token: an HTTP 5xx or 429
     (whatever its body says), a transient ``error`` code, or any other httpx
     failure before a status was judged (no answer, a body over
-    --max-message-size, an undecodable body). Everything else —
+    --max-message-size, an undecodable body), and a 200 whose body is neither
+    JSON nor form-encoded (#505). Everything else —
     ``invalid_grant``, ``invalid_client``, any other 4xx, a 200 without an
     access token — is treated as dead, as every failure was before.
     """
+    if isinstance(e, _UndecodableTokenResponse):
+        # An HTML page on a 200 (captive portal, proxy) is the network's
+        # answer, not the AS's (#505).
+        return False
     if isinstance(e, OAuthTokenError):
         if e.status is not None and (e.status >= 500 or e.status == 429):
             return False
