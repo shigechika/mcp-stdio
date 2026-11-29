@@ -268,7 +268,9 @@ def _read_json_object_file(path: Path) -> dict[str, Any] | None:
     try:
         with f:
             data = json.loads(f.read())
-    except (json.JSONDecodeError, OSError):
+    # UnicodeDecodeError: bytes that are not UTF-8 are as unusable as corrupt
+    # JSON, and it is neither an OSError nor a JSONDecodeError (#506).
+    except (json.JSONDecodeError, UnicodeDecodeError, OSError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -572,6 +574,12 @@ def _read_store(*, for_write: bool = False) -> dict[str, Any]:
                 pass  # best-effort tighten
         with os.fdopen(fd, "r", encoding="utf-8") as f:
             text = f.read()
+    except UnicodeDecodeError:
+        # Bytes that are not even UTF-8 are as unrecoverable as corrupt JSON
+        # (handled below), so they get the same overwrite-safe empty store and
+        # one-time warning instead of crashing every load and save (#506).
+        _warn_unusable_store_once("is not valid UTF-8")
+        return {}
     except OSError as e:
         # Opened but the read itself failed — same trust problem as open failure.
         if for_write:

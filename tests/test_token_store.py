@@ -42,6 +42,12 @@ class TestReadJsonObjectFile:
         p.write_text("{ not json")
         assert _read_json_object_file(p) is None
 
+    def test_invalid_utf8_returns_none(self, tmp_path):
+        """#506: bytes that are not UTF-8 are as unusable as corrupt JSON."""
+        p = tmp_path / "bad.json"
+        p.write_bytes(b'{"a": "\xff\xfe"}')
+        assert _read_json_object_file(p) is None
+
     def test_directory_returns_none(self, tmp_path):
         d = tmp_path / "adir"
         d.mkdir()
@@ -378,6 +384,26 @@ class TestLoadSaveDelete:
         assert "corrupt JSON" in err
         # One-shot: the warning line appears exactly once across both reads.
         assert err.count("corrupt JSON") == 1
+
+    def test_invalid_utf8_store_warns_and_is_replaced(
+        self, tmp_path, monkeypatch, capsys
+    ):
+        """#506: a store with bytes that are not UTF-8 must not crash
+        load/save/delete; like corrupt JSON it reads as empty, warns once, and
+        the next save replaces it."""
+        store_file = tmp_path / "tokens.json"
+        monkeypatch.setattr("mcp_stdio.token_store._STORE_DIR", tmp_path)
+        monkeypatch.setattr("mcp_stdio.token_store._STORE_FILE", store_file)
+        monkeypatch.setattr("mcp_stdio.token_store._warned_corrupt_store", False)
+
+        store_file.write_bytes(b'{"https://a.com/mcp": "\xff\xfe"}')
+        assert load_token("https://a.com/mcp") is None
+        delete_token("https://a.com/mcp")
+        save_token("https://a.com/mcp", TokenData(access_token="new"))
+        loaded = load_token("https://a.com/mcp")
+        assert loaded is not None and loaded.access_token == "new"
+        err = capsys.readouterr().err
+        assert err.count("is not valid UTF-8") == 1
 
     @pytest.mark.parametrize("body", ["[]", "42", '"foo"', "null", "[1, 2, 3]"])
     def test_non_object_store_warns_and_degrades_to_empty(
