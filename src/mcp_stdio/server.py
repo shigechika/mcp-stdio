@@ -4435,6 +4435,8 @@ _CIMD_STALE_GRACE_SECS = 86400.0
 # a failing fetch take its outcome. A rate limit on fetching, not a cached
 # error: the failure itself is never served as a document (draft-02 Sec. 5.2).
 _CIMD_RETRY_BACKOFF_SECS = 30.0
+# RFC 9110 Sec. 5.6.2 token (a field name is one).
+_FIELD_NAME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
 _CIMD_MAX_AGE_RE = re.compile(r'\s*max-age\s*=\s*"?(\d+)"?\s*', re.IGNORECASE)
 _CIMD_SECRET_FIELDS = ("client_secret", "client_secret_expires_at")
 
@@ -8569,10 +8571,16 @@ def serve_main(argv: list[str]) -> None:
                 f"(got {args.token_store_firestore!r})"
             )
         firestore_ref = (parts[0], parts[1])
-    if args.trusted_user_header is not None and any(
-        c in args.trusted_user_header for c in (" ", "\r", "\n", ":")
-    ):
-        parser.error("--trusted-user-header must be a valid header name")
+    if args.trusted_user_header is not None:
+        # Without --enable-oauth nothing reads the header, so an operator who
+        # forgot the flag would have it silently ignored -- and, with no
+        # static token configured (--auth-token or MCP_STDIO_SERVE_TOKEN),
+        # get an open gateway instead of an error (#504).
+        if not args.enable_oauth:
+            parser.error("--trusted-user-header requires --enable-oauth")
+        # RFC 9110 Sec. 5.1: a field name is a non-empty token.
+        if not _FIELD_NAME_RE.fullmatch(args.trusted_user_header):
+            parser.error("--trusted-user-header must be a valid header name")
     if args.access_token_ttl <= 0:
         parser.error("--access-token-ttl must be > 0")
     if args.modern_idle_ttl < 0 or not math.isfinite(args.modern_idle_ttl):

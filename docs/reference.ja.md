@@ -118,7 +118,7 @@ Arguments:
 | `--auth-token TOKEN` | `MCP_STDIO_SERVE_TOKEN` | 静的ベアラートークン。RFC 6750 のとおり ASCII で指定する（OAuth リソースサーバーとして機能；オプション） |
 | `--enable-oauth` | — | 組み込み OAuth 2.1 認可サーバーを有効化（PKCE auth-code、DCR、リフレッシュ） |
 | `--public-url URL` | — | issuer と well-known ドキュメントをピンするパブリック HTTPS URL（リバースプロキシの背後では強く推奨。省略しても serve は起動する） |
-| `--trusted-user-header HEADER` | — | 認証済みユーザーを含む HTTP ヘッダー名（フロントプロキシがクライアント提供のコピーをストリップするため信頼） |
+| `--trusted-user-header HEADER` | — | 認証済みユーザーを含む HTTP ヘッダー名（フロントプロキシがクライアント提供のコピーをストリップするため信頼）。`--enable-oauth` が必要 |
 | `--dev-user USER` | — | **非セキュア、テスト用のみ。** 実際の SSO なしでループバックテスト用のスタンドイン user identity |
 | `--access-token-ttl SECONDS` | `3600` | アクセストークンライフタイム（秒） |
 | `--allow-redirect-uri URL` | — | Dynamic Client Registration で信頼する追加リダイレクト URI（繰り返し可能；例：ウェブベースのクライアント用 `https://claude.ai/api/mcp/auth_callback`） |

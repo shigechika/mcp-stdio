@@ -118,7 +118,7 @@ Arguments:
 | `--auth-token TOKEN` | `MCP_STDIO_SERVE_TOKEN` | Static bearer token; use ASCII, as RFC 6750 requires (acts as OAuth Resource Server; optional) |
 | `--enable-oauth` | — | Enable embedded OAuth 2.1 Authorization Server (PKCE auth-code, DCR, refresh) |
 | `--public-url URL` | — | Public HTTPS URL pinning the issuer and well-known documents (strongly recommended behind a reverse proxy; serve still starts without it) |
-| `--trusted-user-header HEADER` | — | HTTP header name containing the authenticated user (trusted only because the fronting proxy strips client-supplied copies) |
+| `--trusted-user-header HEADER` | — | HTTP header name containing the authenticated user (trusted only because the fronting proxy strips client-supplied copies). Requires `--enable-oauth` |
 | `--dev-user USER` | — | **Insecure, testing only.** Stand-in user identity for loopback testing without real SSO |
 | `--access-token-ttl SECONDS` | `3600` | Access token lifetime in seconds |
 | `--allow-redirect-uri URL` | — | Additional redirect URI to trust for Dynamic Client Registration (repeatable; e.g., `https://claude.ai/api/mcp/auth_callback` for web-based clients) |
