@@ -5,7 +5,7 @@
 
 ### Bug Fixes
 
-* **serve:** refuse a non-ASCII static bearer token at startup ([#501](https://github.com/shigechika/mcp-stdio/issues/501)) ([e5ad687](https://github.com/shigechika/mcp-stdio/commit/e5ad68787118a4280802d023cca5562a940565e7))
+* **serve:** refuse a static bearer token that can never match at startup ([#501](https://github.com/shigechika/mcp-stdio/issues/501)) ([e5ad687](https://github.com/shigechika/mcp-stdio/commit/e5ad68787118a4280802d023cca5562a940565e7))
 
 ## [0.46.2](https://github.com/shigechika/mcp-stdio/compare/v0.46.1...v0.46.2) (2026-11-29)
 
