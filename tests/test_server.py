@@ -3125,6 +3125,62 @@ def _grace():
     return server._REUSE_GRACE_SECS
 
 
+class _HookLock:
+    """A Lock whose next release runs a hook, outside the lock, first."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.hook = None
+
+    def __enter__(self):
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        hook, self.hook = self.hook, None
+        if hook is not None:
+            hook()
+
+
+def test_refresh_replay_racing_the_rotation_revokes_the_new_pair():
+    """#507: a replay that is detected the moment the refresh releases its
+    lock must also revoke the pair that refresh mints. Minting after the
+    lock was released let the pair escape the family revocation."""
+    clock = [1000.0]
+    prov = _provider(now=lambda: clock[0])
+    prov._lock = _HookLock()
+    _, body = prov._issue("u", "c", "", None, family="f")
+    rt0 = body["refresh_token"]
+    status, body = prov.token(
+        {"grant_type": "refresh_token", "refresh_token": rt0, "client_id": "c"}
+    )
+    assert status == 200
+    rt1 = body["refresh_token"]
+    clock[0] += _grace() + 5
+
+    replays = []
+    prov._lock.hook = lambda: replays.append(
+        prov.token(
+            {"grant_type": "refresh_token", "refresh_token": rt0, "client_id": "c"}
+        )
+    )
+    status, body = prov.token(
+        {"grant_type": "refresh_token", "refresh_token": rt1, "client_id": "c"}
+    )
+    assert status == 200
+    assert "reuse detected" in replays[0][1]["error_description"]
+    assert prov.validate_access_token(body["access_token"]) is False
+    status, _ = prov.token(
+        {
+            "grant_type": "refresh_token",
+            "refresh_token": body["refresh_token"],
+            "client_id": "c",
+        }
+    )
+    assert status == 400
+
+
 # --- --token-store: AS state persistence across restarts (#277) ---
 #
 # Rationale: every serve restart (deploy, config change) previously
