@@ -7353,6 +7353,10 @@ def check_connection(
 # generically, without ever parsing a tool-result body (#242).
 _PROACTIVE_REFRESH_RECHECK_SECONDS = 60.0
 _PROACTIVE_REFRESH_MAX_SLEEP = 300.0
+# Shortest wait between two successful proactive refreshes (#515). A token
+# whose whole lifetime fits inside the leeway is due again the moment it
+# arrives; without a floor the loop refreshed back to back.
+_PROACTIVE_REFRESH_MIN_GAP = 1.0
 
 
 def _proactive_refresh_loop(
@@ -7411,6 +7415,24 @@ def _proactive_refresh_loop(
                 # swallows network errors and returns None). Back off before
                 # retrying so a persistently-failing refresh never hot-loops.
                 if stop.wait(recheck):
+                    return
+                continue
+            # A token issued with a lifetime no longer than the leeway is
+            # already past its refresh deadline when it arrives, so the loop
+            # top would refresh again at once, hammering the token endpoint
+            # for as long as the relay runs (#515). Wait half its remaining
+            # life instead (at least _PROACTIVE_REFRESH_MIN_GAP), or the
+            # recheck interval when its expiry is unknown or already past;
+            # the reactive 401 path still covers a token that lapses first.
+            exp = expiry_getter()
+            if exp is not None and exp - leeway - now() <= 0:
+                remaining = exp - now()
+                gap = (
+                    max(remaining / 2, _PROACTIVE_REFRESH_MIN_GAP)
+                    if remaining > 0
+                    else recheck
+                )
+                if stop.wait(gap):
                     return
         except Exception as e:  # noqa: BLE001 — the daemon must never die
             log(f"proactive token refresh error: {e}")
