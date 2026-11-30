@@ -18674,6 +18674,195 @@ class TestStripListenSubscriptionId:
         }
 
 
+_DEEP_JSON = "[" * 2000 + "]" * 2000
+
+
+@pytest.fixture
+def _deep_json_raises(monkeypatch):
+    """Make ``json.loads`` refuse _DEEP_JSON with RecursionError everywhere.
+
+    CPython up to 3.13 already does (the C scanner honours the recursion
+    limit); 3.14+ guards the C stack instead and may parse it, so the
+    refusal is pinned here to keep the tests independent of the version.
+    """
+    real = json.loads
+
+    def loads(s, *args, **kwargs):
+        if isinstance(s, str) and "[" * 1500 in s:
+            raise RecursionError("maximum recursion depth exceeded (pinned)")
+        return real(s, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
+
+
+@pytest.fixture
+def _int_digit_limit():
+    """Pin Python's integer digit limit, whatever PYTHONINTMAXSTRDIGITS says."""
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield
+    sys.set_int_max_str_digits(old)
+
+
+class TestDeeplyNestedJson:
+    """A JSON text nested past the recursion limit makes ``json.loads``
+    raise ``RecursionError`` (a ``RuntimeError``, not a ``ValueError``), and
+    an integer past the digit limit raises a plain ``ValueError``. Where a
+    parse only picks a fallback, such text takes it like any other
+    unparseable text. Where forwarding or replaying it would be unsafe it
+    is not treated as harmless: ``_emit`` drops it, ``_replay_safe`` refuses
+    to replay it, the legacy SSE reader treats it as a broken stream, and
+    ``_post_parsed`` lets the error end the request (no extra POST)."""
+
+    def test_helpers_treat_it_as_unparseable(self, capsys, _deep_json_raises):
+        assert _extract_method_and_name(_DEEP_JSON) == (None, None)
+        assert _extract_response_id(_DEEP_JSON) is None
+
+    def test_emit_drops_a_message_too_deep_to_inspect(
+        self, capsys, _int_digit_limit, _deep_json_raises
+    ):
+        """The cancel filter cannot read it and the answered-checks will
+        owe the client an error, so forwarding it would answer the id
+        twice (or leak a cancelled id's late response)."""
+        deep = '{"jsonrpc":"2.0","id":5,"result":' + _DEEP_JSON + "}"
+        tracker = _CancelTracker()
+        tracker.add(5)
+        _emit(deep, tracker)
+        _emit(deep, _CancelTracker())
+        _emit(deep, None)  # with the cancel filter off as well
+        huge_int = '{"jsonrpc":"2.0","id":6,"result":{"n":' + "9" * 5000 + "}}"
+        _emit(huge_int, _CancelTracker())
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "too large or deeply nested" in captured.err
+
+    def test_a_deep_response_gets_exactly_one_answer(
+        self, httpx_mock, capsys, _deep_json_raises
+    ):
+        """End to end: the deep response is dropped and the id gets the one
+        synthesized "ended without a response" error, never two answers."""
+        deep = '{"jsonrpc":"2.0","id":1,"result":' + _DEEP_JSON + "}"
+        httpx_mock.add_response(
+            stream=IteratorStream([f"data: {deep}\n\n".encode()]),
+            headers={"content-type": "text/event-stream"},
+        )
+        with httpx.Client() as client:
+            _post_and_stream(
+                client, "https://example.com/mcp", '{"id":1}', {}, 1, _CancelTracker()
+            )
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x]
+        assert len(lines) == 1
+        assert lines[0]["id"] == 1 and "error" in lines[0]
+
+    def test_legacy_sse_reader_answers_pending_ids_on_a_deep_reply(
+        self, httpx_mock, _deep_json_raises
+    ):
+        """On the long-lived legacy GET stream nothing else would answer a
+        dropped reply's request, so the reader treats the frame as a broken
+        stream: pending ids get the usual -32000 instead of hanging."""
+        deep = '{"jsonrpc":"2.0","id":7,"result":' + _DEEP_JSON + "}"
+        read_past_deep_frame = []
+
+        def chunks():
+            yield b"event: endpoint\ndata: /post\n\n"
+            yield f"data: {deep}\n\n".encode()
+            # Reached only if the reader kept going after the deep frame:
+            # then a plain EOF, not the frame, would drain id 7.
+            read_past_deep_frame.append(True)
+            yield b": keepalive\n\n"
+
+        httpx_mock.add_response(
+            url="https://example.com/sse",
+            method="GET",
+            stream=IteratorStream(chunks()),
+            headers={"content-type": "text/event-stream"},
+        )
+        state = _SseState()
+        state.track(7)
+        state.clear_busy()  # the POST that sent id 7 has completed
+
+        class _StopOnWait(threading.Event):
+            def wait(self, timeout=None):
+                return True
+
+        state.stop = _StopOnWait()
+        stdout = StringIO()
+        with patch("sys.stdout", stdout), httpx.Client() as client:
+            _sse_reader_loop(client, "https://example.com/sse", {}, state)
+        lines = [json.loads(x) for x in stdout.getvalue().splitlines() if x]
+        assert len(lines) == 1
+        assert lines[0]["id"] == 7 and lines[0]["error"]["code"] == -32000
+        assert read_past_deep_frame == []
+
+    def test_a_deeply_nested_request_is_not_replay_safe(self, _deep_json_raises):
+        """Valid JSON the server may have run must never be replayed just
+        because it is too deep for this parser (a tools/call could run
+        twice)."""
+        line = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":' + (
+            _DEEP_JSON + "}"
+        )
+        assert _replay_safe(line) is False
+        assert _replay_safe("not json") is True
+
+    def test_a_request_past_the_integer_digit_limit_is_not_replay_safe(
+        self, _int_digit_limit
+    ):
+        """A 4301-digit integer is valid JSON a server may parse and run;
+        Python refuses it with a plain ValueError (int_max_str_digits)."""
+        line = (
+            '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"n":'
+            + "9" * 5000
+            + "}}"
+        )
+        assert _replay_safe(line) is False
+
+    def test_listen_stream_survives_a_deeply_nested_frame(
+        self, httpx_mock, _deep_json_raises
+    ):
+        """A server must not end the listen thread with one nested frame:
+        before the fix the RecursionError reached the loop's
+        ``except RuntimeError`` arm and was re-raised."""
+        ack = {
+            "jsonrpc": "2.0",
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {"notifications": {}},
+        }
+        graceful = {
+            "jsonrpc": "2.0",
+            "id": f"{_LISTEN_ID_PREFIX}1",
+            "result": {"resultType": "complete"},
+        }
+        body = (
+            f"event: message\ndata: {json.dumps(ack)}\n\n"
+            f"event: message\ndata: {_DEEP_JSON}\n\n"
+            f"event: message\ndata: {json.dumps(graceful)}\n\n"
+        ).encode()
+        httpx_mock.add_response(
+            url="https://example.com/mcp",
+            stream=IteratorStream([body]),
+            headers={"content-type": "text/event-stream"},
+        )
+        state = _ModernState()
+        state.negotiated_version = "2026-07-28"
+        params = _build_listen_params(state)
+        seen: list[str] = []
+        with httpx.Client() as client:
+            _listen_stream_loop(
+                client=client,
+                url="https://example.com/mcp",
+                params=params,
+                prepare_headers=lambda body: {"Content-Type": "application/json"},
+                tracker=None,
+                stop=threading.Event(),
+                timeout=httpx.Timeout(5),
+                observe=seen.append,
+            )
+        assert len(httpx_mock.get_requests()) == 1
+        # The loop read PAST the deep frame to the graceful end.
+        assert len(seen) == 3
+        assert json.loads(seen[-1]) == graceful
+
+
 class TestHandleListenMessage:
     """Message classification on the listen stream (whitelist semantics)."""
 

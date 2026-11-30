@@ -90,6 +90,38 @@ _REPLAY_SAFE_METHODS = frozenset(
 )
 
 
+# What parsing a JSON text this module did not write can raise. A body
+# nested deeper than the interpreter's recursion limit makes ``json.loads``
+# raise ``RecursionError``, which subclasses ``RuntimeError``, not
+# ``ValueError``: left out, a server could end a listen thread (whose
+# ``except RuntimeError`` arm re-raises) with one small, deeply nested frame,
+# and a stdin line could cost its request an "internal relay error" instead
+# of the usual parse fallback. ``TypeError`` covers a non-str argument.
+_JSON_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError,
+    TypeError,
+    RecursionError,
+)
+
+
+def _exceeds_json_decoder_limits(text: str) -> bool:
+    """True when ``text`` fails ``json.loads`` for a decoder limit only.
+
+    That is, nesting past the recursion limit or an integer past
+    ``sys.get_int_max_str_digits()``: text a peer may well consider valid
+    JSON. A syntax error the decoder reaches first is False. Malformed text
+    nested past the recursion limit fails on depth before its syntax error
+    is seen, so it cannot be told apart and is True as well.
+    """
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    except _JSON_PARSE_ERRORS:
+        return True
+    return False
+
+
 def _replay_safe(content: str) -> bool:
     """Whether ``content`` may be re-POSTed after a post-send transport error.
 
@@ -98,12 +130,18 @@ def _replay_safe(content: str) -> bool:
     the pre-#444 retry policy: a replay can deliver one twice, and the
     server's handler may then run twice, which is accepted because no
     request result depends on it. Unparseable content cannot have executed.
-    A batch array is unsafe: it may carry a ``tools/call``.
+    A batch array is unsafe: it may carry a ``tools/call``. So is a body
+    nested too deeply for this parser: it is still valid JSON that the
+    server may have parsed and run, so ``RecursionError`` is not "unparseable".
     """
     try:
         msg = json.loads(content)
-    except (json.JSONDecodeError, TypeError):
+    except json.JSONDecodeError:
         return True
+    except _JSON_PARSE_ERRORS:
+        # A decoder limit (nesting depth, integer digits), not a syntax
+        # error: valid JSON the server may have parsed and run.
+        return False
     if not isinstance(msg, dict):
         return False
     method = msg.get("method")
@@ -341,7 +379,7 @@ def _extract_id_and_presence(line: str) -> tuple[Any, bool]:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None, False
     if not isinstance(msg, dict):
         return None, False
@@ -412,7 +450,7 @@ def _is_initialize_request(line: str) -> bool:
         return False
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return False
     return isinstance(msg, dict) and msg.get("method") == "initialize"
 
@@ -426,7 +464,7 @@ def _extract_protocol_version(payload: str) -> str | None:
     """
     try:
         msg = json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not isinstance(msg, dict):
         return None
@@ -693,7 +731,7 @@ def _extract_method_and_name(line: str) -> tuple[str | None, str | None]:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None, None
     if not isinstance(msg, dict):
         return None, None  # batch array, or a scalar — no single method
@@ -1107,7 +1145,7 @@ def _extract_log_level(line: str) -> str | None:
         return None
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not isinstance(msg, dict) or msg.get("method") != "logging/setLevel":
         return None
@@ -1612,7 +1650,7 @@ def _first_response_message(
             continue
         try:
             parsed = json.loads(payload)
-        except json.JSONDecodeError:
+        except _JSON_PARSE_ERRORS:
             continue
         if isinstance(parsed, dict) and ("result" in parsed or "error" in parsed):
             return parsed
@@ -2139,7 +2177,7 @@ def _handle_modern_special_method(
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return False, None
     if not isinstance(msg, dict):
         return False, None
@@ -2375,7 +2413,7 @@ def _inject_modern_meta(line: str, modern_state: "_ModernState") -> str:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return line
     if not isinstance(msg, dict) or "method" not in msg:
         return line
@@ -2421,7 +2459,7 @@ def _client_meta_protocol_version(line: str) -> tuple[bool, str | None]:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return False, None
     if not isinstance(msg, dict):
         return False, None
@@ -2567,7 +2605,7 @@ def _extract_cancel_id(line: str) -> Any:
         return None
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not isinstance(msg, dict) or msg.get("method") != "notifications/cancelled":
         return None
@@ -3308,13 +3346,18 @@ def _emit(line: str, tracker: "_CancelTracker | None") -> None:
 
     Raw U+2028 / U+2029 are escaped first (``_escape_js_line_separators``)
     so a client that treats them as line terminators cannot mis-frame the
-    output. The cancel filter then runs: when ``tracker`` is ``None``
-    (feature disabled) the line is written unconditionally; otherwise the
-    line is parsed and only proper JSON-RPC *responses* (objects with an id
-    and either ``result`` or ``error``) are eligible for dropping.
-    Notifications, server-initiated requests, JSON-RPC batches, and
-    anything that fails to parse pass through — the filter is narrowly
-    scoped to the case the spec covers.
+    output. The line is then parsed. Valid JSON this parser refuses only
+    for a decoder limit (nesting depth, integer digits) is dropped, with or
+    without the cancel filter: it may be a response for a cancelled id, and
+    the callers that decide whether the request was answered
+    (``_is_pure_response_for``, ``_extract_response_id``) cannot read it
+    either, so they owe the client an error; forwarding it too would give
+    the id two answers. Then the cancel filter runs: when ``tracker`` is
+    ``None`` (feature disabled) the line is written; otherwise only proper
+    JSON-RPC *responses* (objects with an id and either ``result`` or
+    ``error``) are eligible for dropping. Notifications, server-initiated
+    requests, JSON-RPC batches, and text that is not JSON at all pass
+    through — the filter is narrowly scoped to the case the spec covers.
 
     mcp-stdio's own synthesized error responses (``_error_response``)
     intentionally bypass this gate and call ``_write_line`` directly, so a
@@ -3322,15 +3365,15 @@ def _emit(line: str, tracker: "_CancelTracker | None") -> None:
     an answer for the line it just sent.
     """
     line = _escape_js_line_separators(line)
-    if tracker is None:
-        _write_line(line)
-        return
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except json.JSONDecodeError:
         _write_line(line)
         return
-    if not isinstance(msg, dict):
+    except _JSON_PARSE_ERRORS:
+        log("dropped a message too large or deeply nested to inspect")
+        return
+    if tracker is None or not isinstance(msg, dict):
         _write_line(line)
         return
     # Drop only a pure JSON-RPC RESPONSE (id + result/error, NO method — see
@@ -3377,7 +3420,7 @@ def _extract_response_id(line: str) -> Any:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if _is_pure_response(msg) and _is_scalar_id(msg["id"]):
         return msg["id"]
@@ -3408,7 +3451,7 @@ def _parse_client_response(line: str) -> dict[str, Any] | None:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     return msg if _is_pure_response(msg) else None
 
@@ -3436,7 +3479,7 @@ def _extract_input_required(payload: str, upstream_id: Any) -> dict[str, Any] | 
     """
     try:
         msg = json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not _is_pure_response(msg):
         return None
@@ -3471,7 +3514,7 @@ def _mrtr_rekey(payload: str, upstream_id: Any, client_id: Any) -> str:
         return payload
     try:
         msg = json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return payload
     if not _is_pure_response(msg) or msg["id"] != upstream_id:
         return payload
@@ -3497,7 +3540,7 @@ def _is_pure_response_for(payload: str, target_id: Any) -> bool:
     """
     try:
         msg = json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return False
     return _is_pure_response(msg) and msg["id"] == target_id
 
@@ -3519,7 +3562,7 @@ def _mrtr_pinned_version(line: str) -> str | None:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not isinstance(msg, dict):
         return None
@@ -4859,7 +4902,7 @@ def _normalize_null_arguments(line: str) -> str:
         return line
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return line
     if not isinstance(msg, dict) or msg.get("method") != "tools/call":
         return line
@@ -5009,7 +5052,7 @@ def _detect_paginated_list(line: str) -> tuple[str, str] | None:
     """
     try:
         request = json.loads(line)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not isinstance(request, dict):
         return None
@@ -5057,7 +5100,7 @@ def _paginate_and_stream(
     """
     try:
         request = json.loads(line)
-    except json.JSONDecodeError:
+    except _JSON_PARSE_ERRORS:
         return _post_and_stream(
             client,
             url,
@@ -5340,7 +5383,7 @@ def _cold_start_response(line: str, req_id: Any, has_id: bool) -> str | None:
     """
     try:
         msg = json.loads(line)
-    except (json.JSONDecodeError, ValueError):
+    except _JSON_PARSE_ERRORS:
         msg = None
     method = msg.get("method") if isinstance(msg, dict) else None
 
@@ -5929,7 +5972,7 @@ def _handle_listen_message(
     """
     try:
         msg = json.loads(payload)
-    except (json.JSONDecodeError, TypeError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not isinstance(msg, dict):
         return None
@@ -6925,7 +6968,7 @@ def _listen_error_code(resp: httpx.Response) -> int | None:
     """
     try:
         parsed = json.loads(resp.text)
-    except (json.JSONDecodeError, ValueError):
+    except _JSON_PARSE_ERRORS:
         return None
     if not isinstance(parsed, dict):
         return None
@@ -7140,7 +7183,7 @@ def _parse_streamable_response(resp: httpx.Response) -> dict[str, Any] | None:
         return _first_response_message(_iter_sse_events(_split_sse_text(resp.text)))
     try:
         parsed = json.loads(resp.text)
-    except json.JSONDecodeError:
+    except _JSON_PARSE_ERRORS:
         return None
     return parsed if isinstance(parsed, dict) else None
 
@@ -7341,7 +7384,7 @@ def _check_connection_sse(
                         continue
                     try:
                         result_data = json.loads(data)
-                    except json.JSONDecodeError:
+                    except _JSON_PARSE_ERRORS:
                         continue
                     if isinstance(result_data, dict) and (
                         "result" in result_data or "error" in result_data
@@ -11239,6 +11282,15 @@ def _sse_reader_loop(
                         rid = _extract_response_id(data)
                         if rid is not None:
                             state.untrack(rid)
+                        elif _exceeds_json_decoder_limits(data):
+                            # _emit would drop it, and on this long-lived
+                            # GET stream nothing else would ever answer
+                            # its request. Treat it as a broken stream:
+                            # the safety net below reconnects and
+                            # stream_lost() answers every pending id.
+                            raise ValueError(
+                                "SSE message exceeds the JSON decoder's limits"
+                            )
                         _emit(data, tracker)
 
                 if state.stop.is_set():
