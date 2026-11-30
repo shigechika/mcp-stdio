@@ -104,6 +104,22 @@ _JSON_PARSE_ERRORS: tuple[type[BaseException], ...] = (
 )
 
 
+def _exceeds_json_decoder_limits(text: str) -> bool:
+    """True when ``text`` fails ``json.loads`` for a decoder limit only.
+
+    That is, nesting past the recursion limit or an integer past
+    ``sys.get_int_max_str_digits()``: text a peer may well consider valid
+    JSON. A genuine syntax error is False.
+    """
+    try:
+        json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    except _JSON_PARSE_ERRORS:
+        return True
+    return False
+
+
 def _replay_safe(content: str) -> bool:
     """Whether ``content`` may be re-POSTed after a post-send transport error.
 
@@ -3328,13 +3344,18 @@ def _emit(line: str, tracker: "_CancelTracker | None") -> None:
 
     Raw U+2028 / U+2029 are escaped first (``_escape_js_line_separators``)
     so a client that treats them as line terminators cannot mis-frame the
-    output. The cancel filter then runs: when ``tracker`` is ``None``
-    (feature disabled) the line is written unconditionally; otherwise the
-    line is parsed and only proper JSON-RPC *responses* (objects with an id
-    and either ``result`` or ``error``) are eligible for dropping.
-    Notifications, server-initiated requests, JSON-RPC batches, and
-    anything that fails to parse pass through — the filter is narrowly
-    scoped to the case the spec covers.
+    output. The line is then parsed. Valid JSON this parser refuses only
+    for a decoder limit (nesting depth, integer digits) is dropped, with or
+    without the cancel filter: it may be a response for a cancelled id, and
+    the callers that decide whether the request was answered
+    (``_is_pure_response_for``, ``_extract_response_id``) cannot read it
+    either, so they owe the client an error; forwarding it too would give
+    the id two answers. Then the cancel filter runs: when ``tracker`` is
+    ``None`` (feature disabled) the line is written; otherwise only proper
+    JSON-RPC *responses* (objects with an id and either ``result`` or
+    ``error``) are eligible for dropping. Notifications, server-initiated
+    requests, JSON-RPC batches, and text that is not JSON at all pass
+    through — the filter is narrowly scoped to the case the spec covers.
 
     mcp-stdio's own synthesized error responses (``_error_response``)
     intentionally bypass this gate and call ``_write_line`` directly, so a
@@ -3342,24 +3363,15 @@ def _emit(line: str, tracker: "_CancelTracker | None") -> None:
     an answer for the line it just sent.
     """
     line = _escape_js_line_separators(line)
-    if tracker is None:
-        _write_line(line)
-        return
     try:
         msg = json.loads(line)
     except json.JSONDecodeError:
         _write_line(line)
         return
     except _JSON_PARSE_ERRORS:
-        # Valid JSON this parser refuses for a decoder limit (nesting
-        # depth, integer digits): it may be a response for a cancelled id,
-        # and the callers that decide whether the request was answered
-        # (``_is_pure_response_for``, ``_extract_response_id``) cannot read
-        # it either, so they will owe the client an error. Forwarding it as
-        # well would give the id two answers; drop it.
         log("dropped a message too large or deeply nested to inspect")
         return
-    if not isinstance(msg, dict):
+    if tracker is None or not isinstance(msg, dict):
         _write_line(line)
         return
     # Drop only a pure JSON-RPC RESPONSE (id + result/error, NO method — see
@@ -11268,6 +11280,15 @@ def _sse_reader_loop(
                         rid = _extract_response_id(data)
                         if rid is not None:
                             state.untrack(rid)
+                        elif _exceeds_json_decoder_limits(data):
+                            # _emit would drop it, and on this long-lived
+                            # GET stream nothing else would ever answer
+                            # its request. Treat it as a broken stream:
+                            # the safety net below reconnects and
+                            # stream_lost() answers every pending id.
+                            raise ValueError(
+                                "SSE message exceeds the JSON decoder's limits"
+                            )
                         _emit(data, tracker)
 
                 if state.stop.is_set():

@@ -18677,17 +18677,30 @@ class TestStripListenSubscriptionId:
 _DEEP_JSON = "[" * 100_000 + "]" * 100_000
 
 
+@pytest.fixture
+def _int_digit_limit():
+    """Pin Python's integer digit limit, whatever PYTHONINTMAXSTRDIGITS says."""
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(4300)
+    yield
+    sys.set_int_max_str_digits(old)
+
+
 class TestDeeplyNestedJson:
     """A JSON text nested past the recursion limit makes ``json.loads``
-    raise ``RecursionError`` (a ``RuntimeError``, not a ``ValueError``).
-    Every parse of a line or body this module did not write must treat it
-    like any other unparseable text."""
+    raise ``RecursionError`` (a ``RuntimeError``, not a ``ValueError``), and
+    an integer past the digit limit raises a plain ``ValueError``. Where a
+    parse only picks a fallback, such text takes it like any other
+    unparseable text. Where forwarding or replaying it would be unsafe it
+    is not treated as harmless: ``_emit`` drops it, ``_replay_safe`` refuses
+    to replay it, the legacy SSE reader treats it as a broken stream, and
+    ``_post_parsed`` lets the error end the request (no extra POST)."""
 
     def test_helpers_treat_it_as_unparseable(self, capsys):
         assert _extract_method_and_name(_DEEP_JSON) == (None, None)
         assert _extract_response_id(_DEEP_JSON) is None
 
-    def test_emit_drops_a_message_too_deep_to_inspect(self, capsys):
+    def test_emit_drops_a_message_too_deep_to_inspect(self, capsys, _int_digit_limit):
         """The cancel filter cannot read it and the answered-checks will
         owe the client an error, so forwarding it would answer the id
         twice (or leak a cancelled id's late response)."""
@@ -18696,6 +18709,7 @@ class TestDeeplyNestedJson:
         tracker.add(5)
         _emit(deep, tracker)
         _emit(deep, _CancelTracker())
+        _emit(deep, None)  # with the cancel filter off as well
         huge_int = '{"jsonrpc":"2.0","id":6,"result":{"n":' + "9" * 5000 + "}}"
         _emit(huge_int, _CancelTracker())
         captured = capsys.readouterr()
@@ -18718,6 +18732,35 @@ class TestDeeplyNestedJson:
         assert len(lines) == 1
         assert lines[0]["id"] == 1 and "error" in lines[0]
 
+    def test_legacy_sse_reader_answers_pending_ids_on_a_deep_reply(self, httpx_mock):
+        """On the long-lived legacy GET stream nothing else would answer a
+        dropped reply's request, so the reader treats the frame as a broken
+        stream: pending ids get the usual -32000 instead of hanging."""
+        deep = '{"jsonrpc":"2.0","id":7,"result":' + _DEEP_JSON + "}"
+        httpx_mock.add_response(
+            url="https://example.com/sse",
+            method="GET",
+            stream=IteratorStream(
+                [b"event: endpoint\ndata: /post\n\n", f"data: {deep}\n\n".encode()]
+            ),
+            headers={"content-type": "text/event-stream"},
+        )
+        state = _SseState()
+        state.track(7)
+        state.clear_busy()  # the POST that sent id 7 has completed
+
+        class _StopOnWait(threading.Event):
+            def wait(self, timeout=None):
+                return True
+
+        state.stop = _StopOnWait()
+        stdout = StringIO()
+        with patch("sys.stdout", stdout), httpx.Client() as client:
+            _sse_reader_loop(client, "https://example.com/sse", {}, state)
+        lines = [json.loads(x) for x in stdout.getvalue().splitlines() if x]
+        assert len(lines) == 1
+        assert lines[0]["id"] == 7 and lines[0]["error"]["code"] == -32000
+
     def test_a_deeply_nested_request_is_not_replay_safe(self):
         """Valid JSON the server may have run must never be replayed just
         because it is too deep for this parser (a tools/call could run
@@ -18728,7 +18771,9 @@ class TestDeeplyNestedJson:
         assert _replay_safe(line) is False
         assert _replay_safe("not json") is True
 
-    def test_a_request_past_the_integer_digit_limit_is_not_replay_safe(self):
+    def test_a_request_past_the_integer_digit_limit_is_not_replay_safe(
+        self, _int_digit_limit
+    ):
         """A 4301-digit integer is valid JSON a server may parse and run;
         Python refuses it with a plain ValueError (int_max_str_digits)."""
         line = (
