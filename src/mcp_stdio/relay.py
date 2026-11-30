@@ -3008,7 +3008,7 @@ class _BoundedDeflateDecoder:
 def _raise_no_output(max_bytes: int) -> None:
     raise _MessageTooLargeError(
         f"compressed response sent more than {max_bytes} bytes "
-        f"(--max-message-size) without any decoded output; aborting"
+        f"(--max-message-size) in chunks without any decoded output; aborting"
     )
 
 
@@ -3048,16 +3048,17 @@ def _bounded_decompress_bytes(
     out: list[bytes] = []
     total = 0
     # The decoded total cannot end input that decodes to nothing (empty
-    # deflate blocks without end), so the run of compressed bytes since the
-    # last decoded output is capped too. Only that run: a body flushed many
-    # times can legitimately take more bytes on the wire than decoded.
-    raw_since_output = 0
+    # deflate blocks without end), so consecutive raw chunks that decode to
+    # nothing are capped too, counted AFTER each chunk is decoded so a chunk
+    # that does produce output is never refused for its size. A chunk with
+    # any output resets the count; the compressed total is not capped, since
+    # a body flushed many times can legitimately take more bytes on the wire
+    # than decoded. Memory never grows with silent input either way.
+    silent_raw = 0
     for raw in raw_chunks:
-        raw_since_output += len(raw)
-        if raw_since_output > max_bytes:
-            _raise_no_output(max_bytes)
+        produced = False
         for piece in decoder.decode(raw, _DECOMPRESS_CHUNK_CAP):
-            raw_since_output = 0
+            produced = True
             total += len(piece)
             if total > max_bytes:
                 raise _MessageTooLargeError(
@@ -3065,6 +3066,9 @@ def _bounded_decompress_bytes(
                     f"({max_bytes} bytes); aborting"
                 )
             out.append(piece)
+        silent_raw = 0 if produced else silent_raw + len(raw)
+        if silent_raw > max_bytes:
+            _raise_no_output(max_bytes)
     tail = decoder.flush()
     if tail:
         total += len(tail)
@@ -3093,16 +3097,15 @@ def _bounded_decompress_text(
     decoder = _make_bounded_decoder(coding)
     text_decoder = TextDecoder(encoding=encoding or "utf-8")
     total = 0
-    # Same idle-run cap as _bounded_decompress_bytes. A long-lived stream
-    # that sync-flushes small keepalives can put several times more bytes
-    # on the wire than it decodes, so the compressed total is not capped.
-    raw_since_output = 0
+    # Same silent-chunk cap as _bounded_decompress_bytes. A long-lived
+    # stream that sync-flushes small keepalives can put several times more
+    # bytes on the wire than it decodes, so the compressed total is not
+    # capped.
+    silent_raw = 0
     for raw in raw_chunks:
-        raw_since_output += len(raw)
-        if raw_since_output > max_bytes:
-            _raise_no_output(max_bytes)
+        produced = False
         for piece in decoder.decode(raw, _DECOMPRESS_CHUNK_CAP):
-            raw_since_output = 0
+            produced = True
             total += len(piece)
             if total > max_bytes:
                 raise _MessageTooLargeError(
@@ -3112,6 +3115,9 @@ def _bounded_decompress_text(
             text = text_decoder.decode(piece)
             if text:
                 yield text
+        silent_raw = 0 if produced else silent_raw + len(raw)
+        if silent_raw > max_bytes:
+            _raise_no_output(max_bytes)
     tail = decoder.flush()
     if tail:
         total += len(tail)

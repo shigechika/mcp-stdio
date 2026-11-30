@@ -1847,6 +1847,19 @@ class TestBoundedDecompression:
         text = "".join(_bounded_decompress_text(chunks, "gzip", decoded, None))
         assert text == b"".join(events).decode()
 
+    def test_one_chunk_larger_than_the_cap_that_decodes_is_read(self):
+        """A stored (level 0) gzip body is slightly larger than its decoded
+        size; arriving in one read it must still be decoded, not refused
+        before decoding."""
+        import gzip
+
+        payload = b'{"jsonrpc":"2.0","id":1,"result":{}}'.ljust(4096, b" ")
+        compressed = gzip.compress(payload, compresslevel=0)
+        assert len(compressed) > len(payload)
+        assert _bounded_decompress_bytes([compressed], "gzip", 4096) == payload
+        text = "".join(_bounded_decompress_text([compressed], "gzip", 4096, None))
+        assert text == payload.decode()
+
     @pytest.mark.parametrize("coding", ["gzip", "deflate"])
     def test_zero_output_input_is_capped_by_raw_size(self, coding):
         """Empty stored deflate blocks decode to nothing, so only a cap on
