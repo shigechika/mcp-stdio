@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.46.10](https://github.com/shigechika/mcp-stdio/compare/v0.46.9...v0.46.10) (2026-11-30)
+
+
+### Bug Fixes
+
+* **relay:** treat RecursionError from json.loads as unparseable input ([#534](https://github.com/shigechika/mcp-stdio/issues/534)) ([e39e0e2](https://github.com/shigechika/mcp-stdio/commit/e39e0e2ab52b0a1c987b9d6cd8a8f02e4d09abf7))
+* **serve:** delimit request bodies per RFC 9112 ([#541](https://github.com/shigechika/mcp-stdio/issues/541)) ([4fcb512](https://github.com/shigechika/mcp-stdio/commit/4fcb512157ac0805ab81bfa00f0a1d0e3a1b80e6))
+
 ## [0.46.9](https://github.com/shigechika/mcp-stdio/compare/v0.46.8...v0.46.9) (2026-11-30)
 
 
