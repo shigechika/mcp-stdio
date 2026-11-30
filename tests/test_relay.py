@@ -42,6 +42,7 @@ from mcp_stdio.relay import (
     _ModernState,
     _ResourceSubscriptions,
     _SseState,
+    _BoundedGZipDecoder,
     _bounded_decompress_bytes,
     _bounded_decompress_text,
     _build_discover_probe_request,
@@ -1814,6 +1815,80 @@ class TestBoundedDecompression:
         payload = b'{"jsonrpc": "2.0", "result": {"ok": true}, "id": 1}' * 20
         compressed = gzip.compress(payload)
         assert _bounded_decompress_bytes([compressed], "gzip", 1_000_000) == payload
+
+    def test_bytes_after_the_gzip_stream_end_are_not_accumulated(self):
+        """After the first member's end zlib would append further input to
+        ``unused_data`` with no output, so the decoded cap never trips: the
+        decoder must not feed those bytes to zlib at all."""
+        import gzip
+
+        decoder = _BoundedGZipDecoder()
+        assert b"".join(decoder.decode(gzip.compress(b"{}"), 1024)) == b"{}"
+        for _ in range(3):
+            assert list(decoder.decode(b"x" * 4096, 1024)) == []
+        assert decoder._z.unused_data == b""
+
+    def test_a_flush_per_small_event_is_read_in_full(self):
+        """A compressed SSE stream flushed after every small event costs
+        more bytes on the wire than decoded; it must still be read."""
+        import base64
+        import random
+        import zlib
+
+        rng = random.Random(0)
+        events = [
+            f"data: {base64.b64encode(rng.randbytes(9)).decode()}\n\n".encode()
+            for _ in range(200)
+        ]
+        z = zlib.compressobj(wbits=zlib.MAX_WBITS | 16)
+        chunks = [z.compress(e) + z.flush(zlib.Z_SYNC_FLUSH) for e in events]
+        decoded = sum(map(len, events))
+        assert sum(map(len, chunks)) > decoded  # more on the wire than decoded
+        text = "".join(_bounded_decompress_text(chunks, "gzip", decoded, None))
+        assert text == b"".join(events).decode()
+
+    def test_one_chunk_larger_than_the_cap_that_decodes_is_read(self):
+        """A stored (level 0) gzip body is slightly larger than its decoded
+        size; arriving in one read it must still be decoded, not refused
+        before decoding."""
+        import gzip
+
+        payload = b'{"jsonrpc":"2.0","id":1,"result":{}}'.ljust(4096, b" ")
+        compressed = gzip.compress(payload, compresslevel=0)
+        assert len(compressed) > len(payload)
+        assert _bounded_decompress_bytes([compressed], "gzip", 4096) == payload
+        text = "".join(_bounded_decompress_text([compressed], "gzip", 4096, None))
+        assert text == payload.decode()
+
+    @pytest.mark.parametrize("coding", ["gzip", "deflate"])
+    def test_zero_output_input_is_capped_by_raw_size(self, coding):
+        """Empty stored deflate blocks decode to nothing, so only a cap on
+        the compressed bytes stops a body that streams them forever."""
+        import zlib
+
+        wbits = zlib.MAX_WBITS | 16 if coding == "gzip" else zlib.MAX_WBITS
+        z = zlib.compressobj(wbits=wbits)
+        head = z.compress(b"")
+        empty_block = z.flush(zlib.Z_FULL_FLUSH)  # emits an empty stored block
+        assert empty_block
+        chunks = [head + empty_block] + [empty_block] * 50_000
+        with pytest.raises(_MessageTooLargeError, match="without any decoded output"):
+            _bounded_decompress_bytes(chunks, coding, 10_000)
+        with pytest.raises(_MessageTooLargeError, match="without any decoded output"):
+            list(_bounded_decompress_text(chunks, coding, 10_000, None))
+
+    def test_flushed_keepalives_are_not_capped_in_total(self):
+        """A server that sync-flushes a one-byte keepalive costs about 7
+        bytes on the wire per decoded byte. Only the run of input since the
+        last decoded output is capped."""
+        import zlib
+
+        z = zlib.compressobj(wbits=zlib.MAX_WBITS | 16)
+        chunks = [z.compress(b"\n") + z.flush(zlib.Z_SYNC_FLUSH) for _ in range(3000)]
+        assert sum(map(len, chunks)) > 4 * 3000  # far more on the wire
+        text = "".join(_bounded_decompress_text(chunks, "gzip", 3000, None))
+        assert text == "\n" * 3000
+        assert _bounded_decompress_bytes(chunks, "gzip", 3000) == b"\n" * 3000
 
     def test_bounded_decompress_bytes_deflate_zlib_wrapped_round_trips(self):
         import zlib
