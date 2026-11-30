@@ -6498,6 +6498,11 @@ def _listen_stream_loop(
         # counted as a drop (#270 Phase 2 PR B): the subscription filter
         # moved on while the attempt was in flight.
         reopen = False
+        # True while _handle_listen_message may be writing to stdout, so
+        # the OSError arm can tell a dead stdout (stop) from the stdin
+        # thread's restart close surfacing on the read (reopen). It stays
+        # True when the write raises, which is the case it marks.
+        writing = False
         try:
             with client.stream(
                 "POST", url, content=body, headers=req_headers, timeout=timeout
@@ -6597,9 +6602,11 @@ def _listen_stream_loop(
                                 continue
                             if observe is not None:
                                 observe(data)
+                            writing = True
                             outcome = _handle_listen_message(
                                 data, listen_id, tracker, state, acked=acked
                             )
+                            writing = False
                             if outcome == "ack":
                                 established = True
                                 acked = True
@@ -6624,6 +6631,17 @@ def _listen_stream_loop(
                         if not reopen:
                             # Stream ended with neither graceful signal.
                             if not established:
+                                # A restart close that ENDS the read
+                                # cleanly instead of raising is the
+                                # relay's own doing, not a server that
+                                # never acked: reopen with the new filter
+                                # rather than disable the stream.
+                                if _consume_restart(stop, restart):
+                                    log(
+                                        f"{label}: subscription filter "
+                                        "changed; reopening"
+                                    )
+                                    continue
                                 log(
                                     f"{label}: 200 stream ended without the "
                                     "acknowledgement before the stream was "
@@ -6641,6 +6659,7 @@ def _listen_stream_loop(
                         # by an ack on the same attempt — so a list_changed
                         # here is never forwarded (#352 round-7 finding);
                         # an ack/graceful/terminal still classifies.
+                        writing = True
                         outcome = (
                             _handle_listen_message(
                                 text, listen_id, tracker, state, acked=False
@@ -6648,12 +6667,16 @@ def _listen_stream_loop(
                             if text
                             else None
                         )
+                        writing = False
                         if outcome == "ack":
                             established = True
                             _log_unhonored_subscriptions(state, attempt_params, label)
                         elif outcome is not None:
                             return
                         if not established:
+                            if _consume_restart(stop, restart):
+                                log(f"{label}: subscription filter changed; reopening")
+                                continue
                             log(
                                 f"{label}: 200 response carried no "
                                 "acknowledgement before the stream was ever "
@@ -6686,6 +6709,14 @@ def _listen_stream_loop(
                 # teardown, not a stdout failure — exit silently, exactly
                 # like the HTTPError stop-set arm above.
                 return
+            if not writing and _consume_restart(stop, restart):
+                # The stdin thread's close of the published response can
+                # surface as a raw OSError on the READ too (the teardown
+                # note above); with a restart pending that is a
+                # subscription change, not a dead stdout. A failed stdout
+                # write still stops, restart pending or not.
+                log(f"{label}: subscription filter changed; reopening")
+                continue
             # C12: _emit's stdout write failed (BrokenPipeError is an
             # OSError) — the downstream reader is gone; reconnecting the
             # upstream stream would spin against a dead stdout.
@@ -7599,7 +7630,7 @@ def _client_listen_loop(
                 else:
                     _fail(f"subscriptions/listen failed: HTTP {resp.status_code}")
                 return
-            if "text/event-stream" in resp.headers.get("content-type", ""):
+            if _is_sse_response(resp):
                 for event_type, payload in _iter_sse_events(
                     _iter_sse_lines(_iter_text_bounded(resp, client))
                 ):
