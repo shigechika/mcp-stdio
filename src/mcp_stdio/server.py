@@ -56,6 +56,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, parse_qs, urlencode, urlsplit
+from urllib.request import parse_http_list
 
 from . import __version__
 from .relay import (
@@ -99,6 +100,10 @@ _SERVE_TOKEN_ENV = "MCP_STDIO_SERVE_TOKEN"
 # would read differently.
 _ASCII_DIGITS_RE = re.compile(r"[0-9]+")
 _HEX_DIGITS = b"0123456789abcdefABCDEF"
+# RFC 9110 §5.6.2 tchar, as byte values.
+_TCHAR_BYTES = frozenset(
+    b"!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+)
 _BODY_READ_PIECE = 64 * 1024
 _CHUNK_LINE_MAX = 8192  # a chunk-size line or a trailer field line
 _CHUNK_TRAILER_MAX_LINES = 64
@@ -6333,17 +6338,22 @@ def _chunk_size_field(line: bytes) -> bytes | None:
     """Return the chunk-size of a ``chunk-size [BWS ";" ext] CRLF`` line.
 
     None when the line is too long, does not end in CRLF, holds a bare CR
-    or LF, or its size is not 1*HEXDIG. Parsed by hand rather than with a
-    regular expression so the cost stays linear in the line length.
+    or LF, its size is not 1*HEXDIG, or a ";" is not followed by an
+    extension name (RFC 9112 §7.1.1). The rest of the extension is skipped
+    unchecked. Parsed by hand rather than with a regular expression so the
+    cost stays linear in the line length.
     """
     if len(line) > _CHUNK_LINE_MAX or not line.endswith(b"\r\n"):
         return None
     content = line[:-2]
     if b"\r" in content or b"\n" in content:
         return None
-    size, sep, _ext = content.partition(b";")
+    size, sep, ext = content.partition(b";")
     if sep:
         size = size.rstrip(b" \t")
+        ext = ext.lstrip(b" \t")
+        if not ext or ext[0] not in _TCHAR_BYTES:
+            return None
     if not size or size.strip(_HEX_DIGITS):
         return None
     return size
@@ -7724,9 +7734,10 @@ class _Handler(BaseHTTPRequestHandler):
 
         - ``Transfer-Encoding`` overrides ``Content-Length`` (§6.3), and a
           message carrying both is how request smuggling starts, so it is
-          refused with 400. Only ``chunked`` is understood, which every
-          HTTP/1.1 recipient must parse (§7.1); any other coding gets 501
-          (§6.1).
+          refused with 400. ``chunked`` must be the final coding, applied
+          once (§6.3 item 4), or the request gets 400. It is the only coding
+          understood (every HTTP/1.1 recipient must parse it, §7.1), so any
+          coding applied before it gets 501 (§6.1).
         - ``Content-Length`` must be 1*DIGIT (RFC 9110 §8.6). Several values
           are accepted only when they are identical (§6.3 item 5); differing
           or malformed values get 400.
@@ -7743,8 +7754,14 @@ class _Handler(BaseHTTPRequestHandler):
                     400, "request has both Transfer-Encoding and Content-Length"
                 )
                 return None
-            codings = [c.strip().lower() for line in te_lines for c in line.split(",")]
-            if codings[-1] != "chunked" or codings.count("chunked") != 1:
+            # parse_http_list keeps a quoted comma inside its parameter,
+            # so `custom; p="a,chunked"` stays one coding.
+            codings = [
+                c.split(";", 1)[0].strip().lower()
+                for line in te_lines
+                for c in parse_http_list(line)
+            ]
+            if not codings or codings[-1] != "chunked" or codings.count("chunked") != 1:
                 # §6.3 item 4: chunked must be the final coding, applied
                 # once, or the length cannot be determined.
                 self._framing_error(400, "invalid Transfer-Encoding")
@@ -7858,8 +7875,10 @@ class _Handler(BaseHTTPRequestHandler):
         """GET / DELETE never read a body; if one was sent, its bytes are
         still in the socket and would be read as the next request, so the
         connection is closed after this response instead of reused."""
+        # Only a well-formed zero ("0", "00") is known to carry no body; an
+        # empty or malformed value (`Content-Length: ,`) might.
         if self.headers.get_all("Transfer-Encoding") or any(
-            v.strip().lstrip("0")  # "0" and "00" both declare no body
+            not _ASCII_DIGITS_RE.fullmatch(v.strip()) or v.strip().lstrip("0")
             for line in self.headers.get_all("Content-Length") or []
             for v in line.split(",")
         ):

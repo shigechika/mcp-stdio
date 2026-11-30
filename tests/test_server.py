@@ -4446,6 +4446,10 @@ class TestRequestBodyFraming:
             ("Transfer-Encoding: identity\r\n", b"400"),
             ("Transfer-Encoding: chunked, chunked\r\n", b"400"),
             ("Transfer-Encoding: chunked, gzip\r\n", b"400"),
+            ("Transfer-Encoding: ,\r\n", b"400"),
+            # A quoted comma does not split a coding: one chunked, after an
+            # unsupported coding.
+            ('Transfer-Encoding: custom; p="a,chunked,b", chunked\r\n', b"501"),
             ("Content-Length: +10\r\n", b"400"),
             ("Content-Length: 1_0\r\n", b"400"),
             ("Content-Length: 10\r\nContent-Length: 11\r\n", b"400"),
@@ -4502,12 +4506,17 @@ class TestRequestBodyFraming:
             b"3\r\nabc\r\n;ext\r\n\r\n",  # an extension without a size
             b" 3\r\nabc\r\n0\r\n\r\n",  # leading space
             b"3\r\r\nabc\r\n0\r\n\r\n",  # bare CR before CRLF
+            b"3;\r\nabc\r\n0\r\n\r\n",  # ";" with no extension name
+            b"3; \r\nabc\r\n0\r\n\r\n",  # ";" with only BWS after it
         ],
     )
     def test_a_malformed_chunk_is_refused(self, gateway, body):
+        """The framing error itself, not a later JSON parse error of "abc"."""
         url, _ = gateway
         request = _post_head(url, "Transfer-Encoding: chunked\r\n") + body
-        assert _raw_http(url, request)[0].split(b" ", 2)[1] == b"400"
+        resp = _raw_http(url, request)[0]
+        assert resp.split(b" ", 2)[1] == b"400"
+        assert b"malformed chunked" in resp
 
     def test_an_absurd_chunk_size_gets_413_under_the_default_cap(self, gateway):
         url, _ = gateway
@@ -4573,6 +4582,23 @@ class TestRequestBodyFraming:
         )
         responses = _raw_http(url, delete + follow, read_two=True)
         assert len(responses) == 2 and responses[1].startswith(b"HTTP/1.1 200")
+
+    def test_a_delete_with_an_empty_content_length_list_closes(self, gateway):
+        """`Content-Length: ,` declares no valid zero, so the connection is
+        not reused for bytes that might be a body."""
+        from urllib.parse import urlsplit
+
+        url, _ = gateway
+        parts = urlsplit(url)
+        delete = (
+            f"DELETE {parts.path} HTTP/1.1\r\nHost: {parts.netloc}\r\n"
+            "Content-Length: ,\r\n\r\n"
+        ).encode()
+        follow = _post_head(url, f"Content-Length: {len(_INIT_BODY)}\r\n") + (
+            _INIT_BODY.encode()
+        )
+        responses = _raw_http(url, delete + follow, read_two=True)
+        assert responses[-1] == b""
 
 
 class TestChunkedBodyCap:
