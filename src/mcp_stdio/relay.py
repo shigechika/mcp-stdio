@@ -20,7 +20,7 @@ from collections.abc import Callable, Iterable, Iterator
 from datetime import datetime, timezone
 from typing import Any, NamedTuple
 from urllib.parse import urljoin, urlsplit
-from urllib.request import parse_http_list, parse_keqv_list
+from urllib.request import parse_http_list
 
 import httpx
 
@@ -3615,39 +3615,103 @@ def _error_response_for(body: str, req_id: Any) -> dict[str, Any] | None:
     return parsed if isinstance(parsed.get("error"), dict) else None
 
 
-def _parse_auth_params(header: str | None) -> dict[str, str]:
-    """Parse a WWW-Authenticate challenge's auth-params into a name->value dict.
+_TOKEN68_RE = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
+# An auth-scheme is an HTTP token (RFC 9110 §11.1, §5.6.2): the same
+# character set as an x-mcp-header name.
+_AUTH_SCHEME_RE = _MCP_PARAM_TCHAR_RE
 
-    Splits with the stdlib's quote-aware helpers (``parse_http_list`` +
-    ``parse_keqv_list``) rather than per-name regexes, so a ``name=value``
-    pair is only recognised as a genuine auth-param. This structurally avoids
-    the whole defect class of modelcontextprotocol/python-sdk#3009: a decoy
-    param whose name merely ends in the target (``error_scope=``,
-    ``x.resource_metadata=``) is a distinct key, and a ``scope=`` substring
-    living inside another param's quoted value (an ``error_description`` in
-    prose) stays part of that value and is never mistaken for the parameter.
 
-    Names are lowercased — auth-param names are case-insensitive (RFC 9110
-    §11.2 / RFC 7235 §2.1) — and quoted values are unquoted. A leading
-    auth-scheme token (e.g. ``Bearer``) is dropped. Only a single challenge is
-    parsed: multiple space-separated challenges in one header (RFC 7235 §4.1)
-    are not disentangled by scheme, matching the narrow scope of the callers
-    (they act on a single Bearer challenge).
+def _unquote_auth_value(value: str) -> str:
+    """Strip the quotes of an auth-param quoted-string (RFC 9110 §5.6.4).
+
+    ``parse_http_list`` has already decoded the quoted-pairs while
+    splitting, so the value is not unescaped again here: a second pass
+    would eat a literal backslash.
+    """
+    if len(value) >= 2 and value[0] == '"' and value[-1] == '"':
+        return value[1:-1]
+    return value
+
+
+def _parse_auth_challenges(header: str) -> list[tuple[str | None, dict[str, str]]]:
+    """Split a WWW-Authenticate value into ``(scheme, params)`` challenges.
+
+    RFC 9110 §11.6.1: the field carries one or more comma-separated
+    challenges, each an auth-scheme followed by a token68 or by
+    comma-separated auth-params, and httpx joins repeated header lines with
+    ", " too. The comma split is quote-aware (``parse_http_list``), so a
+    comma inside a quoted value stays in that value. An element whose first
+    word carries no "=" starts a new challenge; a ``name=value`` element
+    belongs to the challenge before it. Auth-param names are lowercased
+    (RFC 9110 §11.2). A repeated name (which RFC 6750 §3 forbids) keeps its
+    last value, as the stdlib parser this replaced did. A token68 is
+    skipped. Params that appear before any scheme form a challenge with
+    scheme None.
+    """
+    challenges: list[tuple[str | None, dict[str, str]]] = []
+    current: dict[str, str] | None = None
+    for item in parse_http_list(header):
+        item = item.strip()
+        if not item:
+            continue
+        head, sep, rest = item.partition(" ")
+        # An auth-param may have whitespace around its "=" (RFC 9110 §11.2,
+        # BWS), so "realm = x" is a param, not a scheme named "realm".
+        is_param = rest.lstrip().startswith("=")
+        if not is_param and "=" not in head and _AUTH_SCHEME_RE.fullmatch(head):
+            current = {}
+            challenges.append((head.lower(), current))
+            item = rest.strip()
+            if not item or (
+                _TOKEN68_RE.fullmatch(item) and "=" not in item.rstrip("=")
+            ):
+                continue  # bare scheme, or a token68
+        name, eq, value = item.partition("=")
+        name = name.strip().lower()
+        if not eq or not name:
+            continue
+        if current is None:
+            current = {}
+            challenges.append((None, current))
+        current[name] = _unquote_auth_value(value.strip())
+    return challenges
+
+
+def _bearer_challenges(header: str | None) -> list[dict[str, str]]:
+    """The auth-params of every Bearer challenge in a WWW-Authenticate value.
+
+    Uses ``_parse_auth_challenges``, so a decoy param whose name merely ends
+    in the target (``error_scope=``, ``x.resource_metadata=``) is a distinct
+    key, and a ``scope=`` substring inside another param's quoted value
+    stays in that value (cf. modelcontextprotocol/python-sdk#3009). Other
+    schemes (Basic, DPoP, ...) are left out, so their ``error`` / ``scope``
+    never count as Bearer's. Params sent with no scheme at all count as one
+    Bearer challenge, as they always have. A server may send several Bearer
+    challenges (RFC 9110 §11.6.1), so a caller after one particular param
+    looks through all of them, from the LAST: the stdlib parser this
+    replaced merged every challenge into one dict where a later value won,
+    and RFC 9110 does not rank challenges, so that order is kept.
     """
     if not header:
-        return {}
-    text = header.strip()
-    # Drop a leading auth-scheme token ("Bearer", "Basic", ...) — it has no
-    # "=", unlike an auth-param. A bare scheme with no params yields {}.
-    head, sep, rest = text.partition(" ")
-    if sep and "=" not in head:
-        text = rest
-    pairs = [item for item in parse_http_list(text) if "=" in item]
-    try:
-        parsed = parse_keqv_list(pairs)
-    except ValueError:
-        return {}
-    return {name.lower(): value for name, value in parsed.items()}
+        return []
+    challenges = _parse_auth_challenges(header.strip())
+    bearer = [params for scheme, params in challenges if scheme == "bearer"]
+    if bearer:
+        return bearer
+    return [params for scheme, params in challenges if scheme is None]
+
+
+def _parse_auth_params(header: str | None) -> dict[str, str]:
+    """The auth-params of the first Bearer challenge (see ``_bearer_challenges``).
+
+    An empty value yields {}. Parsing is best-effort: a malformed value
+    (an unclosed quote, say) is kept as sent rather than rejected, as the
+    stdlib parser this replaced did. Kept for the tests that pin the
+    parser; production callers look through ``_bearer_challenges`` instead,
+    because the param they want may be in a later Bearer challenge.
+    """
+    challenges = _bearer_challenges(header)
+    return challenges[0] if challenges else {}
 
 
 def _parse_www_authenticate_scope(header: str | None) -> str | None:
@@ -3660,11 +3724,13 @@ def _parse_www_authenticate_scope(header: str | None) -> str | None:
     Used to drive RFC 9470 / MCP step-up authorization (cf.
     anthropics/claude-code#44652).
     """
-    params = _parse_auth_params(header)
-    if params.get("error") != "insufficient_scope":
-        return None
-    scope = params.get("scope")
-    return scope.strip() if scope else None
+    for params in reversed(_bearer_challenges(header)):
+        if params.get("error") != "insufficient_scope":
+            continue
+        scope = (params.get("scope") or "").strip()
+        if scope:
+            return scope
+    return None
 
 
 # WHATWG Server-Sent Events recognises only CR, LF, and CRLF as line

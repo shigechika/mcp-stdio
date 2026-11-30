@@ -30,7 +30,13 @@ from urllib.parse import (
 
 import httpx
 
-from .relay import _has_media_type, _read_bounded, _parse_auth_params, log
+from .relay import (
+    _bearer_challenges,
+    _has_media_type,
+    _parse_auth_challenges,
+    _read_bounded,
+    log,
+)
 from .token_store import (
     TokenData,
     delete_token,
@@ -367,11 +373,21 @@ def _parse_resource_metadata_hint(header: str | None) -> str | None:
     RFC 9728 §5.1 defines the ``resource_metadata`` parameter as a hint
     pointing directly to the Protected Resource Metadata document URL.
     Returns the URL string when present; ``None`` otherwise. Uses the shared
-    quote-aware auth-param parser (``_parse_auth_params``), so a decoy param
+    quote-aware auth-param parser (``_bearer_challenges``), so a decoy param
     ending in ``resource_metadata`` or a URL embedded in another param's
     quoted value is not mis-extracted (cf. modelcontextprotocol/python-sdk#3009).
     """
-    return _parse_auth_params(header).get("resource_metadata") or None
+    # Bearer first; RFC 9728 §5.1 also allows the parameter with other
+    # schemes such as DPoP, so fall back to every other challenge. Each
+    # pass looks from the last challenge, keeping the old parser's
+    # "later value wins" (see _bearer_challenges).
+    for params in reversed(_bearer_challenges(header)):
+        if params.get("resource_metadata"):
+            return params["resource_metadata"]
+    for _scheme, params in reversed(_parse_auth_challenges(header or "")):
+        if params.get("resource_metadata"):
+            return params["resource_metadata"]
+    return None
 
 
 def _validate_prm_hint_url(hint_url: str, server_url: str) -> bool:

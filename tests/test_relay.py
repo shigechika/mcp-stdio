@@ -4242,6 +4242,149 @@ class TestParseAuthParams:
         assert _parse_auth_params('realm="mcp"') == {"realm": "mcp"}
 
 
+class TestAuthChallenges:
+    """Several challenges in one WWW-Authenticate value (RFC 9110 §11.6.1),
+    and auth-param values the stdlib parser used to crash on."""
+
+    @pytest.mark.parametrize(
+        "header",
+        [
+            'Bearer error="insufficient_scope", scope=',
+            "Bearer realm=",
+            'Bearer realm="a", scope=, error="insufficient_scope"',
+        ],
+    )
+    def test_an_empty_value_does_not_raise(self, header):
+        # urllib.request.parse_keqv_list raised IndexError on these.
+        assert isinstance(_parse_auth_params(header), dict)
+        assert _parse_www_authenticate_scope(header) is None
+
+    def test_bearer_after_another_scheme_is_found(self):
+        header = 'Basic realm="x", Bearer error="insufficient_scope", scope="read"'
+        assert _parse_auth_params(header) == {
+            "error": "insufficient_scope",
+            "scope": "read",
+        }
+        assert _parse_www_authenticate_scope(header) == "read"
+
+    def test_another_schemes_params_are_not_taken_as_bearer(self):
+        header = 'Bearer realm="a", DPoP error="insufficient_scope", scope="z"'
+        assert _parse_auth_params(header) == {"realm": "a"}
+        assert _parse_www_authenticate_scope(header) is None
+
+    def test_repeated_header_lines_joined_by_httpx(self):
+        resp = httpx.Response(
+            401,
+            headers=[
+                ("www-authenticate", 'Basic realm="x"'),
+                (
+                    "www-authenticate",
+                    'Bearer resource_metadata="https://rs.example/.well-known/x"',
+                ),
+            ],
+        )
+        params = _parse_auth_params(resp.headers.get("www-authenticate"))
+        assert params == {"resource_metadata": "https://rs.example/.well-known/x"}
+
+    def test_a_token68_challenge_is_skipped(self):
+        header = 'Negotiate YIIB0wYGKwYBBQUCoIIBxzCCAcOgMDAuBgkqhkiC9xIBAgIGCSqGSIb3EgECAgYKKwYBBAGCNwICHgYKKwYBBAGCNwICCqKCAY0EggGJYII=, Bearer error="invalid_token"'
+        assert _parse_auth_params(header) == {"error": "invalid_token"}
+
+    def test_params_without_a_scheme_are_still_read(self):
+        assert _parse_auth_params('error="insufficient_scope", scope="a"') == {
+            "error": "insufficient_scope",
+            "scope": "a",
+        }
+
+    def test_a_non_bearer_challenge_alone_yields_nothing(self):
+        assert _parse_auth_params('Basic realm="x"') == {}
+
+    def test_quoted_pair_is_unescaped_once(self):
+        assert _parse_auth_params(r'Bearer error_description="a \"b\" c"') == {
+            "error_description": 'a "b" c'
+        }
+        # A quoted-pair for a backslash leaves ONE literal backslash; a
+        # second unescape pass would have eaten it.
+        assert _parse_auth_params(r'Bearer realm="a\\b"') == {"realm": "a\\b"}
+
+    def test_whitespace_around_the_equals_sign(self):
+        """RFC 9110 §11.2 allows BWS around "=": "realm = x" is a param,
+        not a new scheme that would swallow the params after it."""
+        header = 'Bearer error="insufficient_scope", realm = "mcp", scope="read"'
+        assert _parse_auth_params(header) == {
+            "error": "insufficient_scope",
+            "realm": "mcp",
+            "scope": "read",
+        }
+        assert _parse_www_authenticate_scope(header) == "read"
+
+    def test_step_up_scope_from_a_later_bearer_challenge(self):
+        header = (
+            'Bearer realm="default", '
+            'Bearer realm="tools", error="insufficient_scope", scope="read"'
+        )
+        assert _parse_www_authenticate_scope(header) == "read"
+
+    def test_resource_metadata_from_a_dpop_challenge(self):
+        """RFC 9728 §5.1 allows resource_metadata with other schemes such
+        as DPoP; Bearer is preferred when both carry it."""
+        from mcp_stdio.oauth import _parse_resource_metadata_hint
+
+        assert (
+            _parse_resource_metadata_hint('DPoP resource_metadata="https://rs/prm"')
+            == "https://rs/prm"
+        )
+        assert (
+            _parse_resource_metadata_hint(
+                'DPoP resource_metadata="https://rs/dpop", '
+                'Bearer resource_metadata="https://rs/bearer"'
+            )
+            == "https://rs/bearer"
+        )
+
+    def test_the_last_matching_bearer_challenge_wins(self):
+        """The old parser merged challenges with "later value wins"; RFC
+        9110 does not rank challenges, so that order is kept for both the
+        step-up scope and the resource_metadata hint."""
+        from mcp_stdio.oauth import _parse_resource_metadata_hint
+
+        scope = (
+            'Bearer error="insufficient_scope", scope="read", '
+            'Bearer error="insufficient_scope", scope="write"'
+        )
+        assert _parse_www_authenticate_scope(scope) == "write"
+        hint = (
+            'Bearer resource_metadata="https://rs.example/stale", '
+            'Bearer realm="tools", resource_metadata="https://rs.example/prm"'
+        )
+        assert _parse_resource_metadata_hint(hint) == "https://rs.example/prm"
+
+    def test_a_repeated_param_keeps_its_last_value(self):
+        """RFC 6750 §3 forbids repeats; the stdlib parser kept the last
+        value and so does this one."""
+        header = 'Bearer error="invalid_token", error="insufficient_scope", scope="x"'
+        assert _parse_www_authenticate_scope(header) == "x"
+
+    def test_resource_metadata_from_a_later_bearer_challenge(self):
+        from mcp_stdio.oauth import _parse_resource_metadata_hint
+
+        header = (
+            'Bearer realm="default", '
+            'Bearer resource_metadata="https://rs.example/.well-known/x"'
+        )
+        assert _parse_resource_metadata_hint(header) == (
+            "https://rs.example/.well-known/x"
+        )
+
+    def test_whitespace_only_scope_is_none(self):
+        assert (
+            _parse_www_authenticate_scope(
+                'Bearer error="insufficient_scope", scope=" "'
+            )
+            is None
+        )
+
+
 class TestParseWwwAuthenticateScope:
     """Parse RFC 9470 insufficient_scope challenges."""
 
