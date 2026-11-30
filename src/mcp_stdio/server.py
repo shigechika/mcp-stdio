@@ -7161,9 +7161,9 @@ class _Handler(BaseHTTPRequestHandler):
 
         `select.poll` where it exists (#516): `select.select` raises
         ValueError for a descriptor at or above FD_SETSIZE (1024), and the
-        listen handler reads ValueError as a disconnect, so every stream on
-        a gateway past that many descriptors was closed right after its
-        ack. `select.select` stays as the fallback where poll is missing.
+        listen handler reads ValueError as a disconnect, so a stream whose
+        client socket got such a descriptor number was closed right after
+        its ack. `select.select` stays as the fallback where poll is missing.
         """
         try:
             if hasattr(select, "poll"):

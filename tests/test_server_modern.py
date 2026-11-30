@@ -6186,9 +6186,9 @@ def test_peer_gone_works_on_a_descriptor_above_fd_setsize():
         pytest.skip("the descriptor limit cannot reach the test range")
     if soft != resource.RLIM_INFINITY and soft < need:
         resource.setrlimit(resource.RLIMIT_NOFILE, (need, hard))
-    a, b = socket.socketpair()
-    high = None
+    a = b = high = None
     try:
+        a, b = socket.socketpair()
         # The lowest UNUSED descriptor at or above the target: dup2 would
         # silently close one another part of the process holds.
         high = socket.socket(fileno=fcntl.fcntl(a.fileno(), fcntl.F_DUPFD, target))
@@ -6198,8 +6198,7 @@ def test_peer_gone_works_on_a_descriptor_above_fd_setsize():
         b.close()
         assert server._Handler._peer_gone(handler) is True
     finally:
-        if high is not None:
-            high.close()
-        a.close()
-        b.close()
+        for sock in (high, a, b):
+            if sock is not None:
+                sock.close()
         resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
