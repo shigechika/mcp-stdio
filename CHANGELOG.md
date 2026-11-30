@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.9](https://github.com/shigechika/mcp-stdio/compare/v0.46.8...v0.46.9) (2026-11-30)
+
+
+### Bug Fixes
+
+* **relay:** cap the compressed input of a bounded gzip/deflate decode ([#535](https://github.com/shigechika/mcp-stdio/issues/535)) ([6efcaec](https://github.com/shigechika/mcp-stdio/commit/6efcaece3db70641e7b665d55e2c64e88e81f68d))
+* **relay:** mint a fresh MRTR request id in every round ([#538](https://github.com/shigechika/mcp-stdio/issues/538)) ([fe91bf6](https://github.com/shigechika/mcp-stdio/commit/fe91bf6248870de98452fed413a09eebc671efd2))
+* **relay:** parse WWW-Authenticate challenges per RFC 9110 and read only Bearer ([#539](https://github.com/shigechika/mcp-stdio/issues/539)) ([927fd6c](https://github.com/shigechika/mcp-stdio/commit/927fd6cff9204a465ea4969cadfcc3e3b0d516d3))
+
 ## [0.46.8](https://github.com/shigechika/mcp-stdio/compare/v0.46.7...v0.46.8) (2026-11-30)
 
 
