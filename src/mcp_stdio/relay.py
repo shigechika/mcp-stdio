@@ -2877,6 +2877,12 @@ class _BoundedGZipDecoder:
         self._z = zlib.decompressobj(zlib.MAX_WBITS | 16)
 
     def decode(self, data: bytes, max_output: int) -> Iterator[bytes]:
+        if self._z.eof:
+            # Bytes after the end of the compressed stream are not part of
+            # the body (httpx's own decoder does not read further members
+            # either). Feeding them to zlib would only grow ``unused_data``
+            # with no output to count against the cap.
+            return
         while True:
             try:
                 out = self._z.decompress(data, max_output)
@@ -2959,6 +2965,8 @@ class _BoundedDeflateDecoder:
         yield from self._drain_tail(max_output)
 
     def decode(self, data: bytes, max_output: int) -> Iterator[bytes]:
+        if self._z is not None and self._z.eof:
+            return  # past the end of the stream; see _BoundedGZipDecoder
         if self._z is not None:
             out = self._step(data, max_output)
             if out:
@@ -2997,6 +3005,28 @@ class _BoundedDeflateDecoder:
             raise httpx.DecodingError(str(exc)) from exc
 
 
+def _raw_input_cap(max_bytes: int) -> int:
+    """Cap on the COMPRESSED bytes read for one bounded decode.
+
+    The decoded total alone cannot bound a body whose input produces no
+    output, such as empty deflate blocks streamed without end; this cap is
+    what ends such a body. It is deliberately loose: a compressed SSE stream
+    is usually flushed after every event, and each flush adds a few bytes,
+    so a run of small events can take more bytes on the wire than decoded.
+    Four times the decoded limit leaves room for that while still bounding
+    how much a server can make the relay read.
+    """
+    return 4 * max_bytes + 1024
+
+
+def _check_raw_input(raw_total: int, max_bytes: int) -> None:
+    if raw_total > _raw_input_cap(max_bytes):
+        raise _MessageTooLargeError(
+            f"compressed response exceeds --max-message-size "
+            f"({max_bytes} bytes); aborting"
+        )
+
+
 def _make_bounded_decoder(
     coding: str,
 ) -> "_BoundedGZipDecoder | _BoundedDeflateDecoder":
@@ -3032,7 +3062,10 @@ def _bounded_decompress_bytes(
     decoder = _make_bounded_decoder(coding)
     out: list[bytes] = []
     total = 0
+    raw_total = 0
     for raw in raw_chunks:
+        raw_total += len(raw)
+        _check_raw_input(raw_total, max_bytes)
         for piece in decoder.decode(raw, _DECOMPRESS_CHUNK_CAP):
             total += len(piece)
             if total > max_bytes:
@@ -3069,7 +3102,10 @@ def _bounded_decompress_text(
     decoder = _make_bounded_decoder(coding)
     text_decoder = TextDecoder(encoding=encoding or "utf-8")
     total = 0
+    raw_total = 0
     for raw in raw_chunks:
+        raw_total += len(raw)
+        _check_raw_input(raw_total, max_bytes)
         for piece in decoder.decode(raw, _DECOMPRESS_CHUNK_CAP):
             total += len(piece)
             if total > max_bytes:

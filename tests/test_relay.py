@@ -1815,6 +1815,56 @@ class TestBoundedDecompression:
         compressed = gzip.compress(payload)
         assert _bounded_decompress_bytes([compressed], "gzip", 1_000_000) == payload
 
+    def test_bytes_after_the_gzip_stream_end_are_not_accumulated(self):
+        """After the stream's end zlib would append further input to
+        ``unused_data`` with no output, so the decoded cap never trips:
+        trailing bytes must be dropped, and the raw total still capped."""
+        import gzip
+
+        compressed = gzip.compress(b"{}")
+        junk = b"x" * 4096
+        assert _bounded_decompress_bytes([compressed, junk, junk], "gzip", 100_000) == (
+            b"{}"
+        )
+        with pytest.raises(_MessageTooLargeError, match="compressed response"):
+            _bounded_decompress_bytes([compressed] + [junk] * 200, "gzip", 100_000)
+
+    def test_a_flush_per_small_event_stays_within_the_raw_cap(self):
+        """A compressed SSE stream flushed after every small event costs
+        more bytes on the wire than decoded; it must still be read."""
+        import base64
+        import random
+        import zlib
+
+        rng = random.Random(0)
+        events = [
+            f"data: {base64.b64encode(rng.randbytes(9)).decode()}\n\n".encode()
+            for _ in range(200)
+        ]
+        z = zlib.compressobj(wbits=zlib.MAX_WBITS | 16)
+        chunks = [z.compress(e) + z.flush(zlib.Z_SYNC_FLUSH) for e in events]
+        decoded = sum(map(len, events))
+        assert sum(map(len, chunks)) > decoded  # more on the wire than decoded
+        text = "".join(_bounded_decompress_text(chunks, "gzip", decoded, None))
+        assert text == b"".join(events).decode()
+
+    @pytest.mark.parametrize("coding", ["gzip", "deflate"])
+    def test_zero_output_input_is_capped_by_raw_size(self, coding):
+        """Empty stored deflate blocks decode to nothing, so only a cap on
+        the compressed bytes stops a body that streams them forever."""
+        import zlib
+
+        wbits = zlib.MAX_WBITS | 16 if coding == "gzip" else zlib.MAX_WBITS
+        z = zlib.compressobj(wbits=wbits)
+        head = z.compress(b"")
+        empty_block = z.flush(zlib.Z_FULL_FLUSH)  # emits an empty stored block
+        assert empty_block
+        chunks = [head + empty_block] + [empty_block] * 50_000
+        with pytest.raises(_MessageTooLargeError, match="compressed response"):
+            _bounded_decompress_bytes(chunks, coding, 10_000)
+        with pytest.raises(_MessageTooLargeError, match="compressed response"):
+            list(_bounded_decompress_text(chunks, coding, 10_000, None))
+
     def test_bounded_decompress_bytes_deflate_zlib_wrapped_round_trips(self):
         import zlib
 
