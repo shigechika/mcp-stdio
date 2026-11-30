@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.7](https://github.com/shigechika/mcp-stdio/compare/v0.46.6...v0.46.7) (2026-11-30)
+
+
+### Bug Fixes
+
+* **relay:** read a mixed-case SSE Content-Type as a stream in the dispatch helpers ([#526](https://github.com/shigechika/mcp-stdio/issues/526)) ([9f96e1a](https://github.com/shigechika/mcp-stdio/commit/9f96e1a19fcc124bea3f45286ca9cb98d052ae0f))
+
 ## [0.46.6](https://github.com/shigechika/mcp-stdio/compare/v0.46.5...v0.46.6) (2026-11-30)
 
 
