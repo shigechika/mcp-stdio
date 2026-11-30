@@ -109,7 +109,9 @@ def _exceeds_json_decoder_limits(text: str) -> bool:
 
     That is, nesting past the recursion limit or an integer past
     ``sys.get_int_max_str_digits()``: text a peer may well consider valid
-    JSON. A genuine syntax error is False.
+    JSON. A syntax error the decoder reaches first is False. Malformed text
+    nested past the recursion limit fails on depth before its syntax error
+    is seen, so it cannot be told apart and is True as well.
     """
     try:
         json.loads(text)

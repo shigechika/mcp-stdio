@@ -18761,12 +18761,20 @@ class TestDeeplyNestedJson:
         dropped reply's request, so the reader treats the frame as a broken
         stream: pending ids get the usual -32000 instead of hanging."""
         deep = '{"jsonrpc":"2.0","id":7,"result":' + _DEEP_JSON + "}"
+        read_past_deep_frame = []
+
+        def chunks():
+            yield b"event: endpoint\ndata: /post\n\n"
+            yield f"data: {deep}\n\n".encode()
+            # Reached only if the reader kept going after the deep frame:
+            # then a plain EOF, not the frame, would drain id 7.
+            read_past_deep_frame.append(True)
+            yield b": keepalive\n\n"
+
         httpx_mock.add_response(
             url="https://example.com/sse",
             method="GET",
-            stream=IteratorStream(
-                [b"event: endpoint\ndata: /post\n\n", f"data: {deep}\n\n".encode()]
-            ),
+            stream=IteratorStream(chunks()),
             headers={"content-type": "text/event-stream"},
         )
         state = _SseState()
@@ -18784,6 +18792,7 @@ class TestDeeplyNestedJson:
         lines = [json.loads(x) for x in stdout.getvalue().splitlines() if x]
         assert len(lines) == 1
         assert lines[0]["id"] == 7 and lines[0]["error"]["code"] == -32000
+        assert read_past_deep_frame == []
 
     def test_a_deeply_nested_request_is_not_replay_safe(self, _deep_json_raises):
         """Valid JSON the server may have run must never be replayed just
