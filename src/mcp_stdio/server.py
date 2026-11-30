@@ -770,6 +770,7 @@ class _ListenStream:
         "overflowed",
         "torn_down",
         "subscribe_failure_logged",
+        "resource_refs_taken",
     )
 
     def __init__(
@@ -816,6 +817,15 @@ class _ListenStream:
         # for why it exists even though today's single call-per-stream
         # path cannot yet observe it firing twice.
         self.subscribe_failure_logged: set[str] = set()
+        # The URIs whose reference THIS stream took, written by
+        # `add_resource_subscriptions` and spent by
+        # `release_resource_subscriptions`, both under `_sub_lock`. The
+        # refcount itself is per child and shared by every stream, so it
+        # cannot say whether this stream's own add ever ran: a teardown
+        # that beat its subscribe thread used to decrement a reference
+        # ANOTHER stream holds on the same URI, unsubscribing the child
+        # under that live stream.
+        self.resource_refs_taken: set[str] = set()
 
     def wants(self, method: str) -> bool:
         flag = next((k for k, v in _LISTEN_FILTER_METHODS.items() if v == method), None)
@@ -2727,6 +2737,10 @@ class BackendProcess:
                 return
             responsive = True
             for uri in uris:
+                if listener is not None:
+                    if uri in listener.resource_refs_taken:
+                        continue
+                    listener.resource_refs_taken.add(uri)
                 count, driven = self._resource_refs.get(uri, (0, False))
                 new_count = count + 1
                 self._resource_refs[uri] = (new_count, driven)
@@ -2766,7 +2780,9 @@ class BackendProcess:
                             f"resources/subscribe for {uri!r}; keeping it honored"
                         )
 
-    def release_resource_subscriptions(self, uris: Iterable[str]) -> None:
+    def release_resource_subscriptions(
+        self, uris: Iterable[str], listener: Any = None
+    ) -> None:
         """Drop a reference on each URI, unsubscribing on the last — but
         only if a subscribe ever actually reached the child.
 
@@ -2795,8 +2811,18 @@ class BackendProcess:
         `driven` here closes the first hole outright and narrows the
         second to the same "timeout != processed" ambiguity
         `add_resource_subscriptions` already lives with.
+
+        With a `listener`, only the URIs that stream's own add took a
+        reference for are released (`_ListenStream.resource_refs_taken`).
+        The refcount is shared by every stream on the child, so a stream
+        whose add never ran must not spend a reference another stream
+        holds. `listener` may be `None` for bare unit calls.
         """
         with self._sub_lock:
+            if listener is not None:
+                taken = listener.resource_refs_taken
+                uris = [uri for uri in uris if uri in taken]
+                taken.difference_update(uris)
             responsive = True
             for uri in uris:
                 entry = self._resource_refs.get(uri)
@@ -6859,7 +6885,7 @@ class _Handler(BaseHTTPRequestHandler):
             listener.torn_down = True
             if resource_uris:
                 try:
-                    backend.release_resource_subscriptions(resource_uris)
+                    backend.release_resource_subscriptions(resource_uris, listener)
                 except Exception as exc:  # noqa: BLE001 — teardown boundary
                     # This `finally` may already be unwinding from a client
                     # disconnect or a dead child. Raising here would replace

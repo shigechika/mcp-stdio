@@ -3668,6 +3668,62 @@ def test_a_stream_torn_down_before_its_subscribe_lands_leaves_nothing_behind():
         backend.shutdown()
 
 
+def test_an_early_teardown_does_not_spend_another_streams_reference():
+    """Two streams share one URI on one child. Stream B disconnects before
+    its subscribe thread runs, so its teardown releases first. It must not
+    spend the reference stream A holds: that unsubscribed the child under
+    A, which then never saw another update.
+
+    Revert-check: drop the `resource_refs_taken` filter from
+    `release_resource_subscriptions` and A's reference is gone.
+    """
+    unsubscribed: list[str] = []
+    backend = server.BackendProcess([*_BACKEND], modern_owned=True)
+    original = backend._drive_resource_subscription
+
+    def _record(method, uri):
+        if method == "resources/unsubscribe":
+            unsubscribed.append(uri)
+        return original(method, uri)
+
+    backend._drive_resource_subscription = _record  # type: ignore[method-assign]
+    try:
+        uri = "res://shared"
+        a = server._ListenStream("a", {}, frozenset({uri}))
+        b = server._ListenStream("b", {}, frozenset({uri}))
+        backend.add_resource_subscriptions([uri], "a", a)
+        # B's teardown wins the race against B's own subscribe thread.
+        b.torn_down = True
+        backend.release_resource_subscriptions([uri], b)
+        backend.add_resource_subscriptions([uri], "b", b)
+        assert backend._resource_refs == {uri: (1, True)}
+        assert unsubscribed == []
+        # A's own teardown still releases its reference as before.
+        a.torn_down = True
+        backend.release_resource_subscriptions([uri], a)
+        assert backend._resource_refs == {}
+        assert unsubscribed == [uri]
+    finally:
+        backend.shutdown()
+
+
+def test_a_stream_releases_only_once():
+    """A second release from the same stream is a no-op, so overlapping
+    teardown paths cannot spend a reference twice."""
+    backend = server.BackendProcess([*_BACKEND], modern_owned=True)
+    try:
+        uri = "res://twice"
+        a = server._ListenStream("a", {}, frozenset({uri}))
+        b = server._ListenStream("b", {}, frozenset({uri}))
+        backend.add_resource_subscriptions([uri], "a", a)
+        backend.add_resource_subscriptions([uri], "b", b)
+        backend.release_resource_subscriptions([uri], b)
+        backend.release_resource_subscriptions([uri], b)
+        assert backend._resource_refs == {uri: (1, True)}
+    finally:
+        backend.shutdown()
+
+
 class TestResourceSubscribeDriveIsBounded:
     """A hung child must not hold `_sub_lock` for hours (#388 review).
 
@@ -3965,8 +4021,9 @@ class TestResourceSubscribeFailureLogThrottle:
             # stream's life: it is released (refcount to zero, entry
             # popped — same listener, same `subscribe_failure_logged`
             # set, which is NOT cleared by release) and then referenced
-            # again by the same stream.
-            backend.release_resource_subscriptions(["res://err"])
+            # again by the same stream. The release names the stream, so
+            # it spends the reference that stream's own add took.
+            backend.release_resource_subscriptions(["res://err"], listener)
             backend.add_resource_subscriptions(["res://err"], "l1", listener)
 
             # Wire evidence: the drive really did happen a SECOND time.
