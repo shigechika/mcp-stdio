@@ -1550,6 +1550,23 @@ def _build_discover_probe_request(
     return discover_msg, probe_headers
 
 
+def _has_media_type(resp: httpx.Response, media_type: str) -> bool:
+    """True when ``resp``'s Content-Type names ``media_type`` (lowercase).
+
+    Media types are case-insensitive (RFC 9110 §8.3.1), and only the
+    type/subtype is compared, never the parameters. A Content-Type sent on
+    more than one header line (an origin and a proxy both setting it) matches
+    only when every line names ``media_type``: identical duplicates keep
+    working, conflicting ones never match. The lines are read one by one
+    rather than comma-split, so a comma inside a quoted parameter cannot
+    break the comparison.
+    """
+    lines = resp.headers.get_list("content-type")
+    return bool(lines) and all(
+        line.split(";", 1)[0].strip().lower() == media_type for line in lines
+    )
+
+
 def _is_sse_response(resp: httpx.Response) -> bool:
     """True when ``resp`` declares an SSE body (``text/event-stream``).
 
@@ -1574,8 +1591,7 @@ def _is_sse_response(resp: httpx.Response) -> bool:
     case-sensitive by #350 to keep legacy wire behavior byte-identical and
     were moved onto this helper later as a spec-compliance fix.
     """
-    media_type = resp.headers.get("content-type", "").split(";", 1)[0]
-    return media_type.strip().lower() == "text/event-stream"
+    return _has_media_type(resp, "text/event-stream")
 
 
 def _first_response_message(

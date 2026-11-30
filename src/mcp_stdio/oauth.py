@@ -30,7 +30,7 @@ from urllib.parse import (
 
 import httpx
 
-from .relay import _read_bounded, _parse_auth_params, log
+from .relay import _has_media_type, _read_bounded, _parse_auth_params, log
 from .token_store import (
     TokenData,
     delete_token,
@@ -1283,10 +1283,9 @@ def _is_form_urlencoded(resp: httpx.Response) -> bool:
     """True when ``resp`` declares an ``application/x-www-form-urlencoded`` body.
 
     Only the type/subtype is compared, case-insensitively (RFC 9110 §8.3.1),
-    never the parameters.
+    never the parameters; the rule is shared with relay's SSE detection.
     """
-    media_type = resp.headers.get("content-type", "").split(";", 1)[0]
-    return media_type.strip().lower() == "application/x-www-form-urlencoded"
+    return _has_media_type(resp, "application/x-www-form-urlencoded")
 
 
 def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:

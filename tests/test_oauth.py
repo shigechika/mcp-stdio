@@ -2702,6 +2702,37 @@ class TestParseTokenResponse:
         assert exc.value.error == "invalid_grant"
         assert exc.value.status == 400
 
+    def test_duplicated_form_content_type_is_still_form(self, httpx_mock):
+        """An origin and a proxy can both set the same Content-Type; the
+        identical duplicate still reads as form."""
+        httpx_mock.add_response(
+            url="https://example.com/token",
+            text="access_token=at123&token_type=bearer",
+            headers=[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+        )
+        with httpx.Client() as client:
+            resp = client.post("https://example.com/token")
+        assert _parse_token_response(resp)["access_token"] == "at123"
+
+    def test_conflicting_content_types_are_not_form(self, httpx_mock):
+        """Duplicate Content-Type lines that disagree never pick the form
+        branch."""
+        httpx_mock.add_response(
+            url="https://example.com/token",
+            text="access_token=at123&token_type=bearer",
+            headers=[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("content-type", "application/json"),
+            ],
+        )
+        with httpx.Client() as client:
+            resp = client.post("https://example.com/token")
+        with pytest.raises(RuntimeError, match="non-JSON"):
+            _parse_token_response(resp)
+
     def test_form_type_named_only_in_a_parameter_stays_json(self, httpx_mock):
         """Only the type/subtype decides, never a parameter's text."""
         httpx_mock.add_response(
