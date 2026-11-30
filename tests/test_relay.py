@@ -15590,7 +15590,7 @@ class TestRunModernMrtrBridge:
                 json.dumps(
                     {
                         "jsonrpc": "2.0",
-                        "id": "mcp-stdio/mrtr/1/second",
+                        "id": "mcp-stdio/mrtr/1.1/second",
                         "result": {"action": "accept", "content": {}},
                     }
                 ),
@@ -15606,6 +15606,69 @@ class TestRunModernMrtrBridge:
         # the round the server has already processed.
         assert set(calls[2]["params"]["inputResponses"]) == {"second"}
         assert self._out(output)[-1]["id"] == 2
+
+    def test_a_key_reused_in_a_later_round_gets_a_fresh_id(self, httpx_mock):
+        """Keys are unique only within one result, so round 2 may reuse
+        round 1's key; the minted request must still get an id never used
+        before in the session (MCP base protocol: a request id MUST NOT be
+        reused)."""
+        self._register_listen_stream(httpx_mock)
+        self._register_discover(httpx_mock)
+        self._register_json(
+            httpx_mock,
+            self._input_required(2, {"who": self._elicit()}, state="STATE-1"),
+        )
+        self._register_json(
+            httpx_mock,
+            self._input_required(
+                "mcp-stdio/mrtr-retry/1/1", {"who": self._elicit()}, state="STATE-2"
+            ),
+        )
+        self._register_json(
+            httpx_mock,
+            {"jsonrpc": "2.0", "id": "mcp-stdio/mrtr-retry/1/2", "result": {}},
+        )
+        answer = {"action": "accept", "content": {}}
+        output = self._run_with_stdin(
+            httpx_mock,
+            [
+                self._initialize({"elicitation": {}}),
+                self._call(),
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": "mcp-stdio/mrtr/1/who", "result": answer}
+                ),
+                json.dumps(
+                    {"jsonrpc": "2.0", "id": "mcp-stdio/mrtr/1.1/who", "result": answer}
+                ),
+            ],
+            protocol_era="modern",
+        )
+        minted = [m["id"] for m in self._out(output) if m.get("method")]
+        assert minted == ["mcp-stdio/mrtr/1/who", "mcp-stdio/mrtr/1.1/who"]
+        assert len(self._tool_calls(httpx_mock)) == 3
+        assert self._out(output)[-1]["id"] == 2
+
+    @pytest.mark.parametrize("method", [["roots/list"], {"m": 1}])
+    def test_an_unhashable_input_request_method_aborts_cleanly(
+        self, httpx_mock, method
+    ):
+        """A list or object ``method`` used to raise TypeError after the
+        transaction was registered; it must abort the call like any other
+        unbridgeable input request."""
+        self._register_listen_stream(httpx_mock)
+        self._register_discover(httpx_mock)
+        self._register_json(
+            httpx_mock,
+            self._input_required(2, {"who": {"method": method, "params": {}}}),
+        )
+        output = self._run_with_stdin(
+            httpx_mock,
+            [self._initialize({"elicitation": {}}), self._call()],
+            protocol_era="modern",
+        )
+        last = self._out(output)[-1]
+        assert last["id"] == 2 and "error" in last
+        assert "internal relay error" not in last["error"]["message"]
 
     def test_retry_pins_the_version_of_the_stored_request(self, httpx_mock):
         """Design change 7, both halves at once: the retry is built from

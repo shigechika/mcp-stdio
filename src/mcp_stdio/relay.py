@@ -7914,7 +7914,7 @@ def run(
     result on (``tools/call`` / ``resources/read`` / ``prompts/get``):
     the result is swallowed, its ``inputRequests`` entries are minted as
     ordinary server-initiated requests on stdout under
-    ``mcp-stdio/mrtr/<seq>/<key>`` ids, the client's answers are
+    ``mcp-stdio/mrtr/<seq>/<key>`` ids (``<seq>.<round>/<key>`` after round 1), the client's answers are
     collected, and the ORIGINAL request is re-POSTed with
     ``inputResponses`` plus a value-exact ``requestState`` echo under a
     fresh id (the spec requires the retry id to differ). The final result
@@ -8601,7 +8601,12 @@ def run(
         if not isinstance(entry, dict):
             return None, "server sent a malformed input request"
         method = entry.get("method")
-        capability = _MRTR_REQUEST_CAPABILITY.get(method) if method else None
+        # isinstance first: a list or object here is unhashable, and the
+        # TypeError would escape after the transaction was registered,
+        # leaking its slot.
+        capability = (
+            _MRTR_REQUEST_CAPABILITY.get(method) if isinstance(method, str) else None
+        )
         if capability is None:
             return None, "server requested an input kind the relay cannot bridge"
         envelope: dict[str, Any] = {"jsonrpc": "2.0", "method": method}
@@ -8772,7 +8777,13 @@ def run(
                     f"client never declared (key {key!r})",
                 )
                 return
-            minted.append((f"{_MRTR_ID_PREFIX}{txn['seq']}/{key}", key, envelope))
+            # The round goes into the id after round 1: keys are unique only
+            # within one result, so a later round may reuse one, and a
+            # request id MUST NOT be reused within the session (MCP base
+            # protocol, Requests). Round 1 keeps the plain "<seq>/<key>".
+            rounds = txn["rounds"]
+            stem = f"{txn['seq']}.{rounds}" if rounds else f"{txn['seq']}"
+            minted.append((f"{_MRTR_ID_PREFIX}{stem}/{key}", key, envelope))
         # Commit the round: this round's keys REPLACE the previous
         # round's ("inputRequests keys ... MUST be unique within the scope
         # of the request" is a per-result guarantee, not a cross-round
