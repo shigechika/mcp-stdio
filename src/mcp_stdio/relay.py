@@ -7914,7 +7914,8 @@ def run(
     result on (``tools/call`` / ``resources/read`` / ``prompts/get``):
     the result is swallowed, its ``inputRequests`` entries are minted as
     ordinary server-initiated requests on stdout under
-    ``mcp-stdio/mrtr/<seq>/<key>`` ids (``<seq>.<round>/<key>`` after round 1), the client's answers are
+    ``mcp-stdio/mrtr/<seq>/<key>`` ids (``<seq>.<n>/<key>`` in a later
+    round, n being the number of rounds before it), the client's answers are
     collected, and the ORIGINAL request is re-POSTed with
     ``inputResponses`` plus a value-exact ``requestState`` echo under a
     fresh id (the spec requires the retry id to differ). The final result
@@ -8743,6 +8744,8 @@ def run(
                 "responses": {},
                 "minted": {},
                 "rounds": 0,
+                # Rounds committed so far; numbers minted ids (#537).
+                "opened_rounds": 0,
                 "retry_now": False,
                 # Set by this function, cleared by the retry driver before
                 # each POST: it is how the driver tells "the server opened
@@ -8781,13 +8784,16 @@ def run(
             # within one result, so a later round may reuse one, and a
             # request id MUST NOT be reused within the session (MCP base
             # protocol, Requests). Round 1 keeps the plain "<seq>/<key>".
-            rounds = txn["rounds"]
-            stem = f"{txn['seq']}.{rounds}" if rounds else f"{txn['seq']}"
+            # Numbered by COMMITTED rounds, not retries, so even a second
+            # round opened within one POST gets its own ids.
+            opened = txn["opened_rounds"]
+            stem = f"{txn['seq']}.{opened}" if opened else f"{txn['seq']}"
             minted.append((f"{_MRTR_ID_PREFIX}{stem}/{key}", key, envelope))
         # Commit the round: this round's keys REPLACE the previous
         # round's ("inputRequests keys ... MUST be unique within the scope
         # of the request" is a per-result guarantee, not a cross-round
         # one), and the latest requestState replaces the old one.
+        txn["opened_rounds"] += 1
         txn["expected_keys"] = {key for _, key, _ in minted}
         txn["responses"] = {}
         # #356 deep-review finding (minted-orphan): retire the OLD round's
