@@ -1563,6 +1563,10 @@ def _is_sse_response(resp: httpx.Response) -> bool:
     misclassifies the live modern server as legacy, and forced-modern
     discovery / ``--check`` stall and lose the valid response.
 
+    Only the type/subtype is compared, never the parameters, so a JSON
+    reply whose ``profile`` parameter happens to contain the string
+    ``text/event-stream`` stays JSON.
+
     Every Streamable HTTP detection site uses it (``_post_probe``,
     ``_parse_streamable_response``, ``_post_and_stream``, ``_post_parsed``,
     ``_reinitialize``, ``_listen_stream_loop`` and ``_client_listen_loop``),
@@ -1570,7 +1574,8 @@ def _is_sse_response(resp: httpx.Response) -> bool:
     case-sensitive by #350 to keep legacy wire behavior byte-identical and
     were moved onto this helper later as a spec-compliance fix.
     """
-    return "text/event-stream" in resp.headers.get("content-type", "").lower()
+    media_type = resp.headers.get("content-type", "").split(";", 1)[0]
+    return media_type.strip().lower() == "text/event-stream"
 
 
 def _first_response_message(

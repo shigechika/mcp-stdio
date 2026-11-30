@@ -579,10 +579,29 @@ class TestMixedCaseSseContentType:
             stream=IteratorStream([f"data: {response}\n\n".encode()]),
             headers=self.CT,
         )
-        result = _post_and_stream(httpx.Client(), self.URL, '{"id":1}', {}, 1)
+        with httpx.Client() as client:
+            result = _post_and_stream(client, self.URL, '{"id":1}', {}, 1)
         assert result is not None and result.status_code == 200
         lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x]
         assert lines == [json.loads(response)]
+
+    def test_sse_named_only_in_a_parameter_stays_json(self, httpx_mock, capsys):
+        """Only the type/subtype decides: a JSON reply whose parameter
+        mentions text/event-stream must not be parsed as SSE."""
+        response = {"jsonrpc": "2.0", "id": 1, "result": {}}
+        httpx_mock.add_response(
+            json=response,
+            headers={
+                "content-type": (
+                    'application/json; profile="https://example.com/Text/Event-Stream"'
+                )
+            },
+        )
+        with httpx.Client() as client:
+            result = _post_and_stream(client, self.URL, '{"id":1}', {}, 1)
+        assert result is not None and result.status_code == 200
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x]
+        assert lines == [response]
 
     def test_post_parsed(self, httpx_mock):
         response = '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
@@ -590,7 +609,8 @@ class TestMixedCaseSseContentType:
             stream=IteratorStream([f"data: {response}\n\n".encode()]),
             headers=self.CT,
         )
-        parsed, stream = _post_parsed(httpx.Client(), self.URL, '{"id":1}', {}, 1)
+        with httpx.Client() as client:
+            parsed, stream = _post_parsed(client, self.URL, '{"id":1}', {}, 1)
         assert parsed == json.loads(response)
         assert stream is not None and stream.status_code == 200
 
