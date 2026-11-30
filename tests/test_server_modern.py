@@ -6177,17 +6177,22 @@ def test_peer_gone_works_on_a_descriptor_above_fd_setsize():
     Revert-check: go back to `select.select` and this raises ValueError.
     """
     resource = pytest.importorskip("resource")
+    fcntl = pytest.importorskip("fcntl")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     target = 1100
-    if hard != resource.RLIM_INFINITY and hard <= target:
-        pytest.skip("the descriptor limit cannot reach 1100")
-    if soft != resource.RLIM_INFINITY and soft <= target:
-        resource.setrlimit(resource.RLIMIT_NOFILE, (target + 10, hard))
+    # Room for F_DUPFD to skip past descriptors already open near the target.
+    need = target + 64
+    if hard != resource.RLIM_INFINITY and hard < need:
+        pytest.skip("the descriptor limit cannot reach the test range")
+    if soft != resource.RLIM_INFINITY and soft < need:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (need, hard))
     a, b = socket.socketpair()
     high = None
     try:
-        os.dup2(a.fileno(), target)
-        high = socket.socket(fileno=target)
+        # The lowest UNUSED descriptor at or above the target: dup2 would
+        # silently close one another part of the process holds.
+        high = socket.socket(fileno=fcntl.fcntl(a.fileno(), fcntl.F_DUPFD, target))
+        assert high.fileno() >= 1024
         handler = types.SimpleNamespace(connection=high)
         assert server._Handler._peer_gone(handler) is False
         b.close()
