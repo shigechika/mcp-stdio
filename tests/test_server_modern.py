@@ -3720,6 +3720,10 @@ def test_a_stream_releases_only_once():
         backend.release_resource_subscriptions([uri], b)
         backend.release_resource_subscriptions([uri], b)
         assert backend._resource_refs == {uri: (1, True)}
+        # A duplicate inside one call spends one reference too.
+        backend.add_resource_subscriptions([uri], "b", b)
+        backend.release_resource_subscriptions([uri, uri], b)
+        assert backend._resource_refs == {uri: (1, True)}
     finally:
         backend.shutdown()
 

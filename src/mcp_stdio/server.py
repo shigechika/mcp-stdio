@@ -2819,12 +2819,15 @@ class BackendProcess:
         holds. `listener` may be `None` for bare unit calls.
         """
         with self._sub_lock:
-            if listener is not None:
-                taken = listener.resource_refs_taken
-                uris = [uri for uri in uris if uri in taken]
-                taken.difference_update(uris)
+            taken = listener.resource_refs_taken if listener is not None else None
             responsive = True
             for uri in uris:
+                if taken is not None:
+                    # Consumed per URI, so a duplicate in `uris` cannot
+                    # spend a second reference this stream never took.
+                    if uri not in taken:
+                        continue
+                    taken.discard(uri)
                 entry = self._resource_refs.get(uri)
                 if entry is None:
                     continue
