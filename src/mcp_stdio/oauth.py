@@ -1279,6 +1279,16 @@ def _raise_for_body_error(result: dict[str, Any]) -> None:
         raise _token_error(result)
 
 
+def _is_form_urlencoded(resp: httpx.Response) -> bool:
+    """True when ``resp`` declares an ``application/x-www-form-urlencoded`` body.
+
+    Only the type/subtype is compared, case-insensitively (RFC 9110 §8.3.1),
+    never the parameters.
+    """
+    media_type = resp.headers.get("content-type", "").split(";", 1)[0]
+    return media_type.strip().lower() == "application/x-www-form-urlencoded"
+
+
 def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:
     """Parse a token response, handling both JSON and form-urlencoded formats.
 
@@ -1297,9 +1307,7 @@ def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:
     if resp.status_code >= 400:
         body: dict[str, Any] | None = None
         try:
-            if "application/x-www-form-urlencoded" in resp.headers.get(
-                "content-type", ""
-            ):
+            if _is_form_urlencoded(resp):
                 _qs = dict(parse_qs(resp.text, keep_blank_values=True))
                 body = {k: (v[0] if v else "") for k, v in _qs.items()}
             else:
@@ -1311,8 +1319,7 @@ def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:
 
     resp.raise_for_status()
 
-    content_type = resp.headers.get("content-type", "")
-    if "application/x-www-form-urlencoded" in content_type:
+    if _is_form_urlencoded(resp):
         parsed = dict(parse_qs(resp.text, keep_blank_values=True))
         # parse_qs returns lists; take the FIRST value for every key.
         # A non-conformant duplicate (e.g. access_token=a&access_token=b) must NOT
