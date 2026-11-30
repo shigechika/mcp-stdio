@@ -1563,14 +1563,12 @@ def _is_sse_response(resp: httpx.Response) -> bool:
     misclassifies the live modern server as legacy, and forced-modern
     discovery / ``--check`` stall and lose the valid response.
 
-    Every modern-era detection site uses it (``_post_probe``,
-    ``_parse_streamable_response``, ``_listen_stream_loop`` and
-    ``_client_listen_loop``), so they all apply the identical rule. The
-    legacy dispatch path (``_post_and_stream``, ``_post_parsed``,
-    ``_reinitialize``) keeps its case-sensitive comparison and is
-    deliberately NOT routed through this helper: legacy wire behavior stays
-    byte-identical (the #350 acceptance criterion #3), so those sites are
-    left for a follow-up fix on their own review trail.
+    Every Streamable HTTP detection site uses it (``_post_probe``,
+    ``_parse_streamable_response``, ``_post_and_stream``, ``_post_parsed``,
+    ``_reinitialize``, ``_listen_stream_loop`` and ``_client_listen_loop``),
+    so they all apply the identical rule. The dispatch helpers were left
+    case-sensitive by #350 to keep legacy wire behavior byte-identical and
+    were moved onto this helper later as a spec-compliance fix.
     """
     return "text/event-stream" in resp.headers.get("content-type", "").lower()
 
@@ -4326,8 +4324,7 @@ def _post_and_stream(
                     )
 
                 pv: str | None = None
-                content_type = resp.headers.get("content-type", "")
-                if "text/event-stream" in content_type:
+                if _is_sse_response(resp):
                     for event_type, payload in _iter_sse_events(
                         _iter_sse_lines(_iter_text_bounded(resp, client))
                     ):
@@ -4642,8 +4639,7 @@ def _post_parsed(
                 if resp.status_code != 200:
                     return None, _StreamResult(session, resp.status_code, www_auth)
 
-                content_type = resp.headers.get("content-type", "")
-                if "text/event-stream" in content_type:
+                if _is_sse_response(resp):
                     # A spec-compliant server MAY interleave server-initiated
                     # requests and notifications on the POST's SSE stream BEFORE the
                     # actual JSON-RPC response. Return only the response object (one
@@ -6891,7 +6887,7 @@ def _reinitialize(
     # Re-capture the negotiated protocol version from the InitializeResult so
     # the recovered session's header matches the version actually in force.
     negotiated = protocol_version
-    if "text/event-stream" in resp.headers.get("content-type", ""):
+    if _is_sse_response(resp):
         for event_type, payload in _iter_sse_events(_split_sse_text(resp.text)):
             if event_type == "message":
                 pv = _extract_protocol_version(payload)
