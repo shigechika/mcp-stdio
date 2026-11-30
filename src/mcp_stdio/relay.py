@@ -3578,7 +3578,9 @@ def _error_response_for(body: str, req_id: Any) -> dict[str, Any] | None:
 
 
 _TOKEN68_RE = re.compile(r"[A-Za-z0-9\-._~+/]+=*")
-_AUTH_SCHEME_RE = re.compile(r"[!#$%&'*+\-.^_`|~0-9A-Za-z]+")
+# An auth-scheme is an HTTP token (RFC 9110 §11.1, §5.6.2): the same
+# character set as an x-mcp-header name.
+_AUTH_SCHEME_RE = _MCP_PARAM_TCHAR_RE
 
 
 def _unquote_auth_value(value: str) -> str:
@@ -3603,7 +3605,8 @@ def _parse_auth_challenges(header: str) -> list[tuple[str | None, dict[str, str]
     comma inside a quoted value stays in that value. An element whose first
     word carries no "=" starts a new challenge; a ``name=value`` element
     belongs to the challenge before it. Auth-param names are lowercased
-    (RFC 9110 §11.2); the first occurrence of a name wins. A token68 is
+    (RFC 9110 §11.2). A repeated name (which RFC 6750 §3 forbids) keeps its
+    last value, as the stdlib parser this replaced did. A token68 is
     skipped. Params that appear before any scheme form a challenge with
     scheme None.
     """
@@ -3632,7 +3635,7 @@ def _parse_auth_challenges(header: str) -> list[tuple[str | None, dict[str, str]
         if current is None:
             current = {}
             challenges.append((None, current))
-        current.setdefault(name, _unquote_auth_value(value.strip()))
+        current[name] = _unquote_auth_value(value.strip())
     return challenges
 
 
@@ -3647,7 +3650,9 @@ def _bearer_challenges(header: str | None) -> list[dict[str, str]]:
     never count as Bearer's. Params sent with no scheme at all count as one
     Bearer challenge, as they always have. A server may send several Bearer
     challenges (RFC 9110 §11.6.1), so a caller after one particular param
-    looks through all of them.
+    looks through all of them, from the LAST: the stdlib parser this
+    replaced merged every challenge into one dict where a later value won,
+    and RFC 9110 does not rank challenges, so that order is kept.
     """
     if not header:
         return []
@@ -3661,7 +3666,11 @@ def _bearer_challenges(header: str | None) -> list[dict[str, str]]:
 def _parse_auth_params(header: str | None) -> dict[str, str]:
     """The auth-params of the first Bearer challenge (see ``_bearer_challenges``).
 
-    An empty or unparsable value yields {}.
+    An empty value yields {}. Parsing is best-effort: a malformed value
+    (an unclosed quote, say) is kept as sent rather than rejected, as the
+    stdlib parser this replaced did. Kept for the tests that pin the
+    parser; production callers look through ``_bearer_challenges`` instead,
+    because the param they want may be in a later Bearer challenge.
     """
     challenges = _bearer_challenges(header)
     return challenges[0] if challenges else {}
@@ -3677,7 +3686,7 @@ def _parse_www_authenticate_scope(header: str | None) -> str | None:
     Used to drive RFC 9470 / MCP step-up authorization (cf.
     anthropics/claude-code#44652).
     """
-    for params in _bearer_challenges(header):
+    for params in reversed(_bearer_challenges(header)):
         if params.get("error") != "insufficient_scope":
             continue
         scope = (params.get("scope") or "").strip()

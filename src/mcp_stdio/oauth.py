@@ -30,7 +30,13 @@ from urllib.parse import (
 
 import httpx
 
-from .relay import _bearer_challenges, _has_media_type, _read_bounded, log
+from .relay import (
+    _bearer_challenges,
+    _has_media_type,
+    _parse_auth_challenges,
+    _read_bounded,
+    log,
+)
 from .token_store import (
     TokenData,
     delete_token,
@@ -371,7 +377,14 @@ def _parse_resource_metadata_hint(header: str | None) -> str | None:
     ending in ``resource_metadata`` or a URL embedded in another param's
     quoted value is not mis-extracted (cf. modelcontextprotocol/python-sdk#3009).
     """
-    for params in _bearer_challenges(header):
+    # Bearer first; RFC 9728 §5.1 also allows the parameter with other
+    # schemes such as DPoP, so fall back to every other challenge. Each
+    # pass looks from the last challenge, keeping the old parser's
+    # "later value wins" (see _bearer_challenges).
+    for params in reversed(_bearer_challenges(header)):
+        if params.get("resource_metadata"):
+            return params["resource_metadata"]
+    for _scheme, params in reversed(_parse_auth_challenges(header or "")):
         if params.get("resource_metadata"):
             return params["resource_metadata"]
     return None

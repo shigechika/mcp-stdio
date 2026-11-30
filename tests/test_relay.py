@@ -4250,6 +4250,46 @@ class TestAuthChallenges:
         )
         assert _parse_www_authenticate_scope(header) == "read"
 
+    def test_resource_metadata_from_a_dpop_challenge(self):
+        """RFC 9728 §5.1 allows resource_metadata with other schemes such
+        as DPoP; Bearer is preferred when both carry it."""
+        from mcp_stdio.oauth import _parse_resource_metadata_hint
+
+        assert (
+            _parse_resource_metadata_hint('DPoP resource_metadata="https://rs/prm"')
+            == "https://rs/prm"
+        )
+        assert (
+            _parse_resource_metadata_hint(
+                'DPoP resource_metadata="https://rs/dpop", '
+                'Bearer resource_metadata="https://rs/bearer"'
+            )
+            == "https://rs/bearer"
+        )
+
+    def test_the_last_matching_bearer_challenge_wins(self):
+        """The old parser merged challenges with "later value wins"; RFC
+        9110 does not rank challenges, so that order is kept for both the
+        step-up scope and the resource_metadata hint."""
+        from mcp_stdio.oauth import _parse_resource_metadata_hint
+
+        scope = (
+            'Bearer error="insufficient_scope", scope="read", '
+            'Bearer error="insufficient_scope", scope="write"'
+        )
+        assert _parse_www_authenticate_scope(scope) == "write"
+        hint = (
+            'Bearer resource_metadata="https://rs.example/stale", '
+            'Bearer realm="tools", resource_metadata="https://rs.example/prm"'
+        )
+        assert _parse_resource_metadata_hint(hint) == "https://rs.example/prm"
+
+    def test_a_repeated_param_keeps_its_last_value(self):
+        """RFC 6750 §3 forbids repeats; the stdlib parser kept the last
+        value and so does this one."""
+        header = 'Bearer error="invalid_token", error="insufficient_scope", scope="x"'
+        assert _parse_www_authenticate_scope(header) == "x"
+
     def test_resource_metadata_from_a_later_bearer_challenge(self):
         from mcp_stdio.oauth import _parse_resource_metadata_hint
 
