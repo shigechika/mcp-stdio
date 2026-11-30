@@ -24,6 +24,7 @@ from mcp_stdio.oauth import (
     _origin,
     _make_callback_handler,
     _parse_resource_metadata_hint,
+    OAuthTokenError,
     _parse_token_response,
     _pick_token_endpoint_auth_method,
     _probe_www_authenticate,
@@ -2670,6 +2671,82 @@ class TestParseTokenResponse:
         assert result["access_token"] == "at123"
         assert result["token_type"] == "bearer"
         assert result["scope"] == "repo"
+
+    def test_mixed_case_form_urlencoded_response(self, httpx_mock):
+        """Media types are case-insensitive (RFC 9110 §8.3.1)."""
+        httpx_mock.add_response(
+            url="https://example.com/token",
+            text="access_token=at123&token_type=bearer",
+            headers={
+                "content-type": "Application/X-WWW-Form-Urlencoded; charset=utf-8"
+            },
+        )
+        with httpx.Client() as client:
+            resp = client.post("https://example.com/token")
+        result = _parse_token_response(resp)
+        assert result["access_token"] == "at123"
+
+    def test_mixed_case_form_urlencoded_error_is_surfaced(self, httpx_mock):
+        """The 4xx branch reads a mixed-case form body too, so the RFC 6749
+        §5.2 error reaches the user instead of a bare HTTP status error."""
+        httpx_mock.add_response(
+            url="https://example.com/token",
+            status_code=400,
+            text="error=invalid_grant&error_description=expired",
+            headers={"content-type": "APPLICATION/X-WWW-FORM-URLENCODED"},
+        )
+        with httpx.Client() as client:
+            resp = client.post("https://example.com/token")
+        with pytest.raises(OAuthTokenError, match="expired") as exc:
+            _parse_token_response(resp)
+        assert exc.value.error == "invalid_grant"
+        assert exc.value.status == 400
+
+    def test_duplicated_form_content_type_is_still_form(self, httpx_mock):
+        """An origin and a proxy can both set the same Content-Type; the
+        identical duplicate still reads as form."""
+        httpx_mock.add_response(
+            url="https://example.com/token",
+            text="access_token=at123&token_type=bearer",
+            headers=[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("content-type", "application/x-www-form-urlencoded"),
+            ],
+        )
+        with httpx.Client() as client:
+            resp = client.post("https://example.com/token")
+        assert _parse_token_response(resp)["access_token"] == "at123"
+
+    def test_conflicting_content_types_are_not_form(self, httpx_mock):
+        """Duplicate Content-Type lines that disagree never pick the form
+        branch."""
+        httpx_mock.add_response(
+            url="https://example.com/token",
+            text="access_token=at123&token_type=bearer",
+            headers=[
+                ("content-type", "application/x-www-form-urlencoded"),
+                ("content-type", "application/json"),
+            ],
+        )
+        with httpx.Client() as client:
+            resp = client.post("https://example.com/token")
+        with pytest.raises(RuntimeError, match="non-JSON"):
+            _parse_token_response(resp)
+
+    def test_form_type_named_only_in_a_parameter_stays_json(self, httpx_mock):
+        """Only the type/subtype decides, never a parameter's text."""
+        httpx_mock.add_response(
+            url="https://example.com/token",
+            json={"access_token": "at", "token_type": "Bearer"},
+            headers={
+                "content-type": (
+                    'application/json; profile="urn:application/x-www-form-urlencoded"'
+                )
+            },
+        )
+        with httpx.Client() as client:
+            resp = client.post("https://example.com/token")
+        assert _parse_token_response(resp)["access_token"] == "at"
 
     def test_form_urlencoded_duplicate_key_collapses_to_first(self, httpx_mock):
         """: a non-conformant duplicated form field must collapse to
