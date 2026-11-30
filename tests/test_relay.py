@@ -20412,6 +20412,28 @@ class TestResourceListenStreamLoop:
         assert restart.is_set()
         assert "stdout write failed" in capsys.readouterr().err
 
+    def test_shutdown_during_a_pre_ack_read_exits_without_disabling(
+        self, httpx_mock, capsys
+    ):
+        """Teardown sets stop; a pre-ack read that then ends cleanly is the
+        shutdown, not a server that never acked, so nothing is logged as
+        disabled."""
+        stop = threading.Event()
+
+        class _EndsOnShutdown(httpx.SyncByteStream):
+            def __iter__(self):
+                stop.set()
+                return iter(())
+
+        httpx_mock.add_response(
+            url=self.URL,
+            stream=_EndsOnShutdown(),
+            headers={"content-type": "text/event-stream"},
+        )
+        self._run_loop(uris=[["file:///a"]], stop=stop)
+        assert len(httpx_mock.get_requests()) == 1
+        assert "disabled" not in capsys.readouterr().err
+
     def test_teardown_mid_attempt_never_consumes_the_restart(self, httpx_mock):
         """Design A4, revert-check. Teardown sets stop, then closes the
         dedicated client, then sets restart to wake a parked thread — a

@@ -1563,14 +1563,14 @@ def _is_sse_response(resp: httpx.Response) -> bool:
     misclassifies the live modern server as legacy, and forced-modern
     discovery / ``--check`` stall and lose the valid response.
 
-    Shared by ``_post_probe`` and ``_parse_streamable_response`` — the two
-    detection sites THIS branch introduces — so both apply the identical
-    rule. The pre-existing legacy dispatch path (``_post_and_stream``,
-    ``_post_parsed``, ``_reinitialize``) shares the case-sensitive
-    comparison on main but is deliberately NOT routed through this helper:
-    this branch's discipline is that legacy wire behavior stays
-    byte-identical (acceptance criterion #3), so those sites are left for a
-    follow-up fix on their own review trail.
+    Every modern-era detection site uses it (``_post_probe``,
+    ``_parse_streamable_response``, ``_listen_stream_loop`` and
+    ``_client_listen_loop``), so they all apply the identical rule. The
+    legacy dispatch path (``_post_and_stream``, ``_post_parsed``,
+    ``_reinitialize``) keeps its case-sensitive comparison and is
+    deliberately NOT routed through this helper: legacy wire behavior stays
+    byte-identical (the #350 acceptance criterion #3), so those sites are
+    left for a follow-up fix on their own review trail.
     """
     return "text/event-stream" in resp.headers.get("content-type", "").lower()
 
@@ -6636,6 +6636,8 @@ def _listen_stream_loop(
                                 # relay's own doing, not a server that
                                 # never acked: reopen with the new filter
                                 # rather than disable the stream.
+                                if stop.is_set():
+                                    return
                                 if _consume_restart(stop, restart):
                                     log(
                                         f"{label}: subscription filter "
@@ -6674,6 +6676,8 @@ def _listen_stream_loop(
                         elif outcome is not None:
                             return
                         if not established:
+                            if stop.is_set():
+                                return
                             if _consume_restart(stop, restart):
                                 log(f"{label}: subscription filter changed; reopening")
                                 continue
