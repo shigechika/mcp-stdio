@@ -7454,6 +7454,10 @@ class TestProactiveRefresh:
 
         def refresher():
             calls.append(clock[0])
+            # A call budget independent of wait(), so a regression fails
+            # the assertions below instead of hanging the suite.
+            if len(calls) >= 3:
+                stop.set()
             return {"Authorization": f"Bearer t{len(calls)}"}
 
         _proactive_refresh_loop(
@@ -7487,14 +7491,19 @@ class TestProactiveRefresh:
                 stop.set()
                 return True
 
+        calls = []
+
+        def refresher():
+            calls.append(1)
+            if len(calls) >= 3:  # bounded even if wait() is never reached
+                stop.set()
+            return {"Authorization": "Bearer new"}
+
         _proactive_refresh_loop(
-            **self._loop_kwargs(
-                refresher=lambda: {"Authorization": "Bearer new"},
-                stop=_Stop(),
-                recheck=42.0,
-            )
+            **self._loop_kwargs(refresher=refresher, stop=_Stop(), recheck=42.0)
         )
         assert waits == [42.0]
+        assert len(calls) == 1
 
     def test_none_expiry_polls_without_refreshing(self):
         """A None expiry (no token / non-expiring) idles without refreshing."""
