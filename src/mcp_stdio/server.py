@@ -98,7 +98,7 @@ _SERVE_TOKEN_ENV = "MCP_STDIO_SERVE_TOKEN"
 # also accepts "+10", "1_0" and non-ASCII digits, which a proxy in front
 # would read differently.
 _ASCII_DIGITS_RE = re.compile(r"[0-9]+")
-_CHUNK_SIZE_LINE_RE = re.compile(rb"([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?\r\n")
+_HEX_DIGITS = b"0123456789abcdefABCDEF"
 _BODY_READ_PIECE = 64 * 1024
 _CHUNK_LINE_MAX = 8192  # a chunk-size line or a trailer field line
 _CHUNK_TRAILER_MAX_LINES = 64
@@ -6329,6 +6329,26 @@ def _drop_client_capabilities(
     return {**msg, "params": {**params, "capabilities": kept}}
 
 
+def _chunk_size_field(line: bytes) -> bytes | None:
+    """Return the chunk-size of a ``chunk-size [BWS ";" ext] CRLF`` line.
+
+    None when the line is too long, does not end in CRLF, holds a bare CR
+    or LF, or its size is not 1*HEXDIG. Parsed by hand rather than with a
+    regular expression so the cost stays linear in the line length.
+    """
+    if len(line) > _CHUNK_LINE_MAX or not line.endswith(b"\r\n"):
+        return None
+    content = line[:-2]
+    if b"\r" in content or b"\n" in content:
+        return None
+    size, sep, _ext = content.partition(b";")
+    if sep:
+        size = size.rstrip(b" \t")
+    if not size or size.strip(_HEX_DIGITS):
+        return None
+    return size
+
+
 class _Handler(BaseHTTPRequestHandler):
     """Streamable HTTP MCP endpoint backed by a per-session stdio child.
 
@@ -7801,15 +7821,11 @@ class _Handler(BaseHTTPRequestHandler):
             # 1*HEXDIG and nothing around it: a leading space or a bare CR
             # read loosely here but strictly by a proxy is exactly how two
             # parsers end up disagreeing on where the body ends.
-            match = (
-                _CHUNK_SIZE_LINE_RE.fullmatch(line)
-                if len(line) <= _CHUNK_LINE_MAX
-                else None
-            )
-            if match is None:
+            size_field = _chunk_size_field(line)
+            if size_field is None:
                 self._framing_error(400, "malformed chunked body")
                 return None
-            size_text = match.group(1).lstrip(b"0") or b"0"
+            size_text = size_field.lstrip(b"0") or b"0"
             if len(size_text) > _MAX_CHUNK_SIZE_HEX_DIGITS:
                 if cap > 0:
                     self._too_large()
