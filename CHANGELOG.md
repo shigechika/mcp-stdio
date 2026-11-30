@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.6](https://github.com/shigechika/mcp-stdio/compare/v0.46.5...v0.46.6) (2026-11-30)
+
+
+### Bug Fixes
+
+* **relay:** reopen listen streams on every restart close and read SSE case-insensitively ([#523](https://github.com/shigechika/mcp-stdio/issues/523)) ([1af6512](https://github.com/shigechika/mcp-stdio/commit/1af6512536938ad8e00d6802ef2fce19792f8694))
+
 ## [0.46.5](https://github.com/shigechika/mcp-stdio/compare/v0.46.4...v0.46.5) (2026-11-30)
 
 
