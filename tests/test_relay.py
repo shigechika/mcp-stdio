@@ -20321,6 +20321,119 @@ class TestResourceListenStreamLoop:
         self._run_loop(uris=[["file:///a"]], restart=restart)
         assert len(httpx_mock.get_requests()) == 2
 
+    def test_restart_that_ends_an_sse_read_before_the_ack_reopens(
+        self, httpx_mock, capsys
+    ):
+        """A restart close that ENDS the read cleanly (no exception) before
+        the ack is the relay's own doing; it must reopen with the new
+        filter, not disable the stream as a server that never acked."""
+        httpx_mock.add_response(
+            url=self.URL,
+            stream=self._sse(),
+            headers={"content-type": "text/event-stream"},
+        )
+        httpx_mock.add_response(
+            url=self.URL,
+            stream=self._sse(self._ack(), self._graceful(attempt=2)),
+            headers={"content-type": "text/event-stream"},
+        )
+        restart = threading.Event()
+        restart.set()
+        self._run_loop(uris=[["file:///a"]], restart=restart)
+        assert len(httpx_mock.get_requests()) == 2
+        assert not restart.is_set()
+        err = capsys.readouterr().err
+        assert "subscription filter changed; reopening" in err
+        assert "disabled" not in err
+
+    def test_restart_that_ends_a_json_read_before_the_ack_reopens(
+        self, httpx_mock, capsys
+    ):
+        httpx_mock.add_response(
+            url=self.URL, text="", headers={"content-type": "application/json"}
+        )
+        httpx_mock.add_response(
+            url=self.URL,
+            text=json.dumps(self._graceful(attempt=2)),
+            headers={"content-type": "application/json"},
+        )
+        restart = threading.Event()
+        restart.set()
+        self._run_loop(uris=[["file:///a"]], restart=restart)
+        assert len(httpx_mock.get_requests()) == 2
+        err = capsys.readouterr().err
+        assert "subscription filter changed; reopening" in err
+        assert "disabled" not in err
+
+    def test_raw_oserror_from_a_restart_close_reopens(self, httpx_mock, capsys):
+        """The close of the published response can surface as a raw
+        OSError (not an httpx error); with a restart pending that is a
+        subscription change, not a failed stdout write."""
+
+        class _ClosedMidRead(httpx.SyncByteStream):
+            def __iter__(self):
+                raise OSError("closed by the relay")
+                yield b""  # pragma: no cover
+
+        httpx_mock.add_response(
+            url=self.URL,
+            stream=_ClosedMidRead(),
+            headers={"content-type": "text/event-stream"},
+        )
+        httpx_mock.add_response(
+            url=self.URL,
+            stream=self._sse(self._ack(), self._graceful(attempt=2)),
+            headers={"content-type": "text/event-stream"},
+        )
+        restart = threading.Event()
+        restart.set()
+        self._run_loop(uris=[["file:///a"]], restart=restart)
+        assert len(httpx_mock.get_requests()) == 2
+        err = capsys.readouterr().err
+        assert "subscription filter changed; reopening" in err
+        assert "stdout write failed" not in err
+
+    def test_stdout_failure_stops_even_with_a_restart_pending(self, httpx_mock, capsys):
+        """A broken stdout during a pending subscription change must still
+        stop the stream: only an OSError from the READ is a restart close."""
+        httpx_mock.add_response(
+            url=self.URL,
+            stream=self._sse(self._ack()),
+            headers={"content-type": "text/event-stream"},
+        )
+        restart = threading.Event()
+        restart.set()
+        with patch(
+            "mcp_stdio.relay._handle_listen_message",
+            side_effect=BrokenPipeError("stdout gone"),
+        ):
+            self._run_loop(uris=[["file:///a"]], restart=restart)
+        assert len(httpx_mock.get_requests()) == 1
+        assert restart.is_set()
+        assert "stdout write failed" in capsys.readouterr().err
+
+    def test_shutdown_during_a_pre_ack_read_exits_without_disabling(
+        self, httpx_mock, capsys
+    ):
+        """Teardown sets stop; a pre-ack read that then ends cleanly is the
+        shutdown, not a server that never acked, so nothing is logged as
+        disabled."""
+        stop = threading.Event()
+
+        class _EndsOnShutdown(httpx.SyncByteStream):
+            def __iter__(self):
+                stop.set()
+                return iter(())
+
+        httpx_mock.add_response(
+            url=self.URL,
+            stream=_EndsOnShutdown(),
+            headers={"content-type": "text/event-stream"},
+        )
+        self._run_loop(uris=[["file:///a"]], stop=stop)
+        assert len(httpx_mock.get_requests()) == 1
+        assert "disabled" not in capsys.readouterr().err
+
     def test_teardown_mid_attempt_never_consumes_the_restart(self, httpx_mock):
         """Design A4, revert-check. Teardown sets stop, then closes the
         dedicated client, then sets restart to wake a parked thread — a
@@ -20579,6 +20692,16 @@ class TestClientListenLoop:
 
     def test_final_response_is_passed_through_without_error(self, httpx_mock):
         self._sse(httpx_mock, self.ACK, self.FINAL)
+        out = self._run(httpx_mock)
+        assert out == [json.loads(self.ACK), json.loads(self.FINAL)]
+
+    def test_mixed_case_content_type_is_read_as_sse(self, httpx_mock):
+        """Media types are case-insensitive (RFC 9110 §8.3.1)."""
+        body = f"data: {self.ACK}\n\ndata: {self.FINAL}\n\n".encode()
+        httpx_mock.add_response(
+            stream=IteratorStream([body]),
+            headers={"content-type": "Text/Event-Stream"},
+        )
         out = self._run(httpx_mock)
         assert out == [json.loads(self.ACK), json.loads(self.FINAL)]
 
