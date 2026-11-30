@@ -2878,9 +2878,9 @@ class _BoundedGZipDecoder:
 
     def decode(self, data: bytes, max_output: int) -> Iterator[bytes]:
         if self._z.eof:
-            # Bytes after the end of the compressed stream are not part of
-            # the body (httpx's own decoder does not read further members
-            # either). Feeding them to zlib would only grow ``unused_data``
+            # The first gzip member has ended. Like httpx's own decoder,
+            # this one does not decode further members, so their bytes are
+            # ignored; feeding them to zlib would only grow ``unused_data``
             # with no output to count against the cap.
             return
         while True:
@@ -2966,7 +2966,7 @@ class _BoundedDeflateDecoder:
 
     def decode(self, data: bytes, max_output: int) -> Iterator[bytes]:
         if self._z is not None and self._z.eof:
-            return  # past the end of the stream; see _BoundedGZipDecoder
+            return  # past the end of the stream; ignored, see _BoundedGZipDecoder
         if self._z is not None:
             out = self._step(data, max_output)
             if out:
@@ -3005,26 +3005,11 @@ class _BoundedDeflateDecoder:
             raise httpx.DecodingError(str(exc)) from exc
 
 
-def _raw_input_cap(max_bytes: int) -> int:
-    """Cap on the COMPRESSED bytes read for one bounded decode.
-
-    The decoded total alone cannot bound a body whose input produces no
-    output, such as empty deflate blocks streamed without end; this cap is
-    what ends such a body. It is deliberately loose: a compressed SSE stream
-    is usually flushed after every event, and each flush adds a few bytes,
-    so a run of small events can take more bytes on the wire than decoded.
-    Four times the decoded limit leaves room for that while still bounding
-    how much a server can make the relay read.
-    """
-    return 4 * max_bytes + 1024
-
-
-def _check_raw_input(raw_total: int, max_bytes: int) -> None:
-    if raw_total > _raw_input_cap(max_bytes):
-        raise _MessageTooLargeError(
-            f"compressed response exceeds --max-message-size "
-            f"({max_bytes} bytes); aborting"
-        )
+def _raise_no_output(max_bytes: int) -> None:
+    raise _MessageTooLargeError(
+        f"compressed response sent more than {max_bytes} bytes "
+        f"(--max-message-size) without any decoded output; aborting"
+    )
 
 
 def _make_bounded_decoder(
@@ -3062,11 +3047,17 @@ def _bounded_decompress_bytes(
     decoder = _make_bounded_decoder(coding)
     out: list[bytes] = []
     total = 0
-    raw_total = 0
+    # The decoded total cannot end input that decodes to nothing (empty
+    # deflate blocks without end), so the run of compressed bytes since the
+    # last decoded output is capped too. Only that run: a body flushed many
+    # times can legitimately take more bytes on the wire than decoded.
+    raw_since_output = 0
     for raw in raw_chunks:
-        raw_total += len(raw)
-        _check_raw_input(raw_total, max_bytes)
+        raw_since_output += len(raw)
+        if raw_since_output > max_bytes:
+            _raise_no_output(max_bytes)
         for piece in decoder.decode(raw, _DECOMPRESS_CHUNK_CAP):
+            raw_since_output = 0
             total += len(piece)
             if total > max_bytes:
                 raise _MessageTooLargeError(
@@ -3102,11 +3093,16 @@ def _bounded_decompress_text(
     decoder = _make_bounded_decoder(coding)
     text_decoder = TextDecoder(encoding=encoding or "utf-8")
     total = 0
-    raw_total = 0
+    # Same idle-run cap as _bounded_decompress_bytes. A long-lived stream
+    # that sync-flushes small keepalives can put several times more bytes
+    # on the wire than it decodes, so the compressed total is not capped.
+    raw_since_output = 0
     for raw in raw_chunks:
-        raw_total += len(raw)
-        _check_raw_input(raw_total, max_bytes)
+        raw_since_output += len(raw)
+        if raw_since_output > max_bytes:
+            _raise_no_output(max_bytes)
         for piece in decoder.decode(raw, _DECOMPRESS_CHUNK_CAP):
+            raw_since_output = 0
             total += len(piece)
             if total > max_bytes:
                 raise _MessageTooLargeError(
