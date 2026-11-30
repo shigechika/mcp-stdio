@@ -90,6 +90,20 @@ _REPLAY_SAFE_METHODS = frozenset(
 )
 
 
+# What parsing a JSON text this module did not write can raise. A body
+# nested deeper than the interpreter's recursion limit makes ``json.loads``
+# raise ``RecursionError``, which subclasses ``RuntimeError``, not
+# ``ValueError``: left out, a server could end a listen thread (whose
+# ``except RuntimeError`` arm re-raises) with one small, deeply nested frame,
+# and a stdin line could cost its request an "internal relay error" instead
+# of the usual parse fallback. ``TypeError`` covers a non-str argument.
+_JSON_PARSE_ERRORS: tuple[type[BaseException], ...] = (
+    ValueError,
+    TypeError,
+    RecursionError,
+)
+
+
 def _replay_safe(content: str) -> bool:
     """Whether ``content`` may be re-POSTed after a post-send transport error.
 
@@ -104,10 +118,12 @@ def _replay_safe(content: str) -> bool:
     """
     try:
         msg = json.loads(content)
-    except RecursionError:
-        return False
-    except _JSON_PARSE_ERRORS:
+    except json.JSONDecodeError:
         return True
+    except _JSON_PARSE_ERRORS:
+        # A decoder limit (nesting depth, integer digits), not a syntax
+        # error: valid JSON the server may have parsed and run.
+        return False
     if not isinstance(msg, dict):
         return False
     method = msg.get("method")
@@ -2447,19 +2463,6 @@ def _client_meta_protocol_version(line: str) -> tuple[bool, str | None]:
 # side). As a stdin-to-HTTP middleman, mcp-stdio can enforce the receiver
 # SHOULD on the wire by dropping any upstream response whose id has been
 # cancelled by the client — see _CancelTracker and _emit below.
-# What parsing a JSON text this module did not write can raise. A body
-# nested deeper than the interpreter's recursion limit makes ``json.loads``
-# raise ``RecursionError``, which subclasses ``RuntimeError``, not
-# ``ValueError``: left out, a server could end a listen thread (whose
-# ``except RuntimeError`` arm re-raises) with one small, deeply nested frame,
-# and a stdin line could cost its request an "internal relay error" instead
-# of the usual parse fallback. ``TypeError`` covers a non-str argument.
-_JSON_PARSE_ERRORS: tuple[type[BaseException], ...] = (
-    ValueError,
-    TypeError,
-    RecursionError,
-)
-
 _CANCEL_TTL_SECS = 60.0
 _CANCEL_GC_THRESHOLD = 256
 _CANCELLED_METHOD_RE = re.compile(r'"method"\s*:\s*"notifications/cancelled"')
@@ -3344,8 +3347,17 @@ def _emit(line: str, tracker: "_CancelTracker | None") -> None:
         return
     try:
         msg = json.loads(line)
-    except _JSON_PARSE_ERRORS:
+    except json.JSONDecodeError:
         _write_line(line)
+        return
+    except _JSON_PARSE_ERRORS:
+        # Valid JSON this parser refuses for a decoder limit (nesting
+        # depth, integer digits): it may be a response for a cancelled id,
+        # and the callers that decide whether the request was answered
+        # (``_is_pure_response_for``, ``_extract_response_id``) cannot read
+        # it either, so they will owe the client an error. Forwarding it as
+        # well would give the id two answers; drop it.
+        log("dropped a message too large or deeply nested to inspect")
         return
     if not isinstance(msg, dict):
         _write_line(line)
@@ -4802,7 +4814,7 @@ def _post_parsed(
                             continue
                         try:
                             parsed = json.loads(payload)
-                        except _JSON_PARSE_ERRORS:
+                        except json.JSONDecodeError:
                             # Non-JSON message: not the response object. Leave it to
                             # trigger the parsed=None fallback (re-POST) rather than
                             # forwarding garbage — the fallback re-fetches the real
@@ -4826,7 +4838,7 @@ def _post_parsed(
                     return None, _StreamResult(session, 200)
                 try:
                     return json.loads(text), _StreamResult(session, 200)
-                except _JSON_PARSE_ERRORS:
+                except json.JSONDecodeError:
                     return None, _StreamResult(session, 200)
         except httpx.HTTPError as e:
             # Broadest request-level supertype: covers every transient transport

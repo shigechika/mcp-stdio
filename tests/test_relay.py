@@ -18686,8 +18686,37 @@ class TestDeeplyNestedJson:
     def test_helpers_treat_it_as_unparseable(self, capsys):
         assert _extract_method_and_name(_DEEP_JSON) == (None, None)
         assert _extract_response_id(_DEEP_JSON) is None
-        _emit(_DEEP_JSON, None)
-        assert capsys.readouterr().out == _DEEP_JSON + "\n"
+
+    def test_emit_drops_a_message_too_deep_to_inspect(self, capsys):
+        """The cancel filter cannot read it and the answered-checks will
+        owe the client an error, so forwarding it would answer the id
+        twice (or leak a cancelled id's late response)."""
+        deep = '{"jsonrpc":"2.0","id":5,"result":' + _DEEP_JSON + "}"
+        tracker = _CancelTracker()
+        tracker.add(5)
+        _emit(deep, tracker)
+        _emit(deep, _CancelTracker())
+        huge_int = '{"jsonrpc":"2.0","id":6,"result":{"n":' + "9" * 5000 + "}}"
+        _emit(huge_int, _CancelTracker())
+        captured = capsys.readouterr()
+        assert captured.out == ""
+        assert "too large or deeply nested" in captured.err
+
+    def test_a_deep_response_gets_exactly_one_answer(self, httpx_mock, capsys):
+        """End to end: the deep response is dropped and the id gets the one
+        synthesized "ended without a response" error, never two answers."""
+        deep = '{"jsonrpc":"2.0","id":1,"result":' + _DEEP_JSON + "}"
+        httpx_mock.add_response(
+            stream=IteratorStream([f"data: {deep}\n\n".encode()]),
+            headers={"content-type": "text/event-stream"},
+        )
+        with httpx.Client() as client:
+            _post_and_stream(
+                client, "https://example.com/mcp", '{"id":1}', {}, 1, _CancelTracker()
+            )
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x]
+        assert len(lines) == 1
+        assert lines[0]["id"] == 1 and "error" in lines[0]
 
     def test_a_deeply_nested_request_is_not_replay_safe(self):
         """Valid JSON the server may have run must never be replayed just
@@ -18698,6 +18727,16 @@ class TestDeeplyNestedJson:
         )
         assert _replay_safe(line) is False
         assert _replay_safe("not json") is True
+
+    def test_a_request_past_the_integer_digit_limit_is_not_replay_safe(self):
+        """A 4301-digit integer is valid JSON a server may parse and run;
+        Python refuses it with a plain ValueError (int_max_str_digits)."""
+        line = (
+            '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"n":'
+            + "9" * 5000
+            + "}}"
+        )
+        assert _replay_safe(line) is False
 
     def test_listen_stream_survives_a_deeply_nested_frame(self, httpx_mock):
         """A server must not end the listen thread with one nested frame:
@@ -18726,6 +18765,7 @@ class TestDeeplyNestedJson:
         state = _ModernState()
         state.negotiated_version = "2026-07-28"
         params = _build_listen_params(state)
+        seen: list[str] = []
         with httpx.Client() as client:
             _listen_stream_loop(
                 client=client,
@@ -18735,8 +18775,12 @@ class TestDeeplyNestedJson:
                 tracker=None,
                 stop=threading.Event(),
                 timeout=httpx.Timeout(5),
+                observe=seen.append,
             )
         assert len(httpx_mock.get_requests()) == 1
+        # The loop read PAST the deep frame to the graceful end.
+        assert len(seen) == 3
+        assert json.loads(seen[-1]) == graceful
 
 
 class TestHandleListenMessage:
