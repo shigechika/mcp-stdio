@@ -7412,6 +7412,20 @@ def _proactive_refresh_loop(
                 # retrying so a persistently-failing refresh never hot-loops.
                 if stop.wait(recheck):
                     return
+                continue
+            # A token issued with a lifetime no longer than the leeway is
+            # already past its refresh deadline when it arrives, so the loop
+            # top would refresh again at once, hammering the token endpoint
+            # for as long as the relay runs (#515). Wait half its remaining
+            # life instead, which still replaces it while it is valid and
+            # keeps the rate at two refreshes per lifetime the server chose;
+            # wait the recheck interval when it reports as already expired
+            # (a stale store), where the reactive 401 path takes over.
+            exp = expiry_getter()
+            if exp is not None and exp - leeway - now() <= 0:
+                remaining = exp - now()
+                if stop.wait(remaining / 2 if remaining > 0 else recheck):
+                    return
         except Exception as e:  # noqa: BLE001 — the daemon must never die
             log(f"proactive token refresh error: {e}")
             if stop.wait(recheck):

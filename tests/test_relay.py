@@ -7428,6 +7428,83 @@ class TestProactiveRefresh:
         assert len(calls) == 3
         assert headers["Authorization"] == "Bearer new"
 
+    def test_short_lived_token_does_not_refresh_back_to_back(self):
+        """#515: a token whose lifetime fits inside the leeway is due again
+        the moment it arrives. After a successful refresh the loop must
+        wait instead of refreshing again at once.
+
+        Revert-check: drop the post-refresh wait and the loop calls the
+        refresher repeatedly with no wait in between.
+        """
+        stop = threading.Event()
+        calls = []
+        waits = []
+        clock = [1000.0]
+
+        class _Stop:
+            def is_set(self):
+                return stop.is_set()
+
+            def wait(self, timeout):
+                waits.append(timeout)
+                clock[0] += timeout
+                if len(calls) >= 2:
+                    stop.set()
+                return stop.is_set()
+
+        def refresher():
+            calls.append(clock[0])
+            # A call budget independent of wait(), so a regression fails
+            # the assertions below instead of hanging the suite.
+            if len(calls) >= 3:
+                stop.set()
+            return {"Authorization": f"Bearer t{len(calls)}"}
+
+        _proactive_refresh_loop(
+            **self._loop_kwargs(
+                refresher=refresher,
+                # Each token lives 30 s; the leeway is 60 s.
+                expiry_getter=lambda: (calls[-1] if calls else clock[0]) + 30.0,
+                leeway=60.0,
+                now=lambda: clock[0],
+                stop=_Stop(),
+                recheck=60.0,
+            )
+        )
+        assert len(calls) == 2
+        # Half the 30 s lifetime passed between the two refreshes.
+        assert waits[0] == 15.0
+        assert calls[1] - calls[0] == 15.0
+
+    def test_refresh_reporting_an_expired_token_waits_recheck(self):
+        """#515: when the refreshed expiry is already past (a stale store),
+        the loop waits the recheck interval rather than spinning."""
+        stop = threading.Event()
+        waits = []
+
+        class _Stop:
+            def is_set(self):
+                return stop.is_set()
+
+            def wait(self, timeout):
+                waits.append(timeout)
+                stop.set()
+                return True
+
+        calls = []
+
+        def refresher():
+            calls.append(1)
+            if len(calls) >= 3:  # bounded even if wait() is never reached
+                stop.set()
+            return {"Authorization": "Bearer new"}
+
+        _proactive_refresh_loop(
+            **self._loop_kwargs(refresher=refresher, stop=_Stop(), recheck=42.0)
+        )
+        assert waits == [42.0]
+        assert len(calls) == 1
+
     def test_none_expiry_polls_without_refreshing(self):
         """A None expiry (no token / non-expiring) idles without refreshing."""
         stop = threading.Event()
