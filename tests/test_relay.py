@@ -18674,6 +18674,71 @@ class TestStripListenSubscriptionId:
         }
 
 
+_DEEP_JSON = "[" * 100_000 + "]" * 100_000
+
+
+class TestDeeplyNestedJson:
+    """A JSON text nested past the recursion limit makes ``json.loads``
+    raise ``RecursionError`` (a ``RuntimeError``, not a ``ValueError``).
+    Every parse of a line or body this module did not write must treat it
+    like any other unparseable text."""
+
+    def test_helpers_treat_it_as_unparseable(self, capsys):
+        assert _extract_method_and_name(_DEEP_JSON) == (None, None)
+        assert _extract_response_id(_DEEP_JSON) is None
+        _emit(_DEEP_JSON, None)
+        assert capsys.readouterr().out == _DEEP_JSON + "\n"
+
+    def test_a_deeply_nested_request_is_not_replay_safe(self):
+        """Valid JSON the server may have run must never be replayed just
+        because it is too deep for this parser (a tools/call could run
+        twice)."""
+        line = '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":' + (
+            _DEEP_JSON + "}"
+        )
+        assert _replay_safe(line) is False
+        assert _replay_safe("not json") is True
+
+    def test_listen_stream_survives_a_deeply_nested_frame(self, httpx_mock):
+        """A server must not end the listen thread with one nested frame:
+        before the fix the RecursionError reached the loop's
+        ``except RuntimeError`` arm and was re-raised."""
+        ack = {
+            "jsonrpc": "2.0",
+            "method": "notifications/subscriptions/acknowledged",
+            "params": {"notifications": {}},
+        }
+        graceful = {
+            "jsonrpc": "2.0",
+            "id": f"{_LISTEN_ID_PREFIX}1",
+            "result": {"resultType": "complete"},
+        }
+        body = (
+            f"event: message\ndata: {json.dumps(ack)}\n\n"
+            f"event: message\ndata: {_DEEP_JSON}\n\n"
+            f"event: message\ndata: {json.dumps(graceful)}\n\n"
+        ).encode()
+        httpx_mock.add_response(
+            url="https://example.com/mcp",
+            stream=IteratorStream([body]),
+            headers={"content-type": "text/event-stream"},
+        )
+        state = _ModernState()
+        state.negotiated_version = "2026-07-28"
+        params = _build_listen_params(state)
+        with httpx.Client() as client:
+            _listen_stream_loop(
+                client=client,
+                url="https://example.com/mcp",
+                params=params,
+                prepare_headers=lambda body: {"Content-Type": "application/json"},
+                tracker=None,
+                stop=threading.Event(),
+                timeout=httpx.Timeout(5),
+            )
+        assert len(httpx_mock.get_requests()) == 1
+
+
 class TestHandleListenMessage:
     """Message classification on the listen stream (whitelist semantics)."""
 
