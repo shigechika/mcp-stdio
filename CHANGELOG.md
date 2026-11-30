@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.46.5](https://github.com/shigechika/mcp-stdio/compare/v0.46.4...v0.46.5) (2026-11-30)
+
+
+### Bug Fixes
+
+* **relay:** pause between proactive refreshes of short-lived tokens ([#518](https://github.com/shigechika/mcp-stdio/issues/518)) ([a84c81a](https://github.com/shigechika/mcp-stdio/commit/a84c81a515f08324ce053bc0ed334d3fb950cfbb))
+* **serve:** check listen peers with poll so high descriptors work ([#519](https://github.com/shigechika/mcp-stdio/issues/519)) ([d821fc8](https://github.com/shigechika/mcp-stdio/commit/d821fc89fb7624526bad3b60182c21cdde8037cf))
+* **serve:** release only the resource references a listen stream took ([#517](https://github.com/shigechika/mcp-stdio/issues/517)) ([0cede16](https://github.com/shigechika/mcp-stdio/commit/0cede16fcebfe86c9c40108d31134c258cda0dd8))
+
 ## [0.46.4](https://github.com/shigechika/mcp-stdio/compare/v0.46.3...v0.46.4) (2026-11-29)
 
 
