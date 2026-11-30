@@ -35,9 +35,11 @@ import hashlib
 import os
 import re
 import socket
+import select
 from urllib.parse import urlsplit
 import sys
 import threading
+import types
 import time
 
 from unittest.mock import patch
@@ -6222,3 +6224,42 @@ def test_serve_main_accept_claimless_resource_read(monkeypatch):
     assert seen["accept_claimless_resource_read"] is True
     server.serve_main(["--", "true"])
     assert seen["accept_claimless_resource_read"] is False
+
+
+@pytest.mark.skipif(
+    not hasattr(select, "poll") or sys.platform == "win32",
+    reason="poll() and descriptor numbers above FD_SETSIZE are POSIX-only",
+)
+def test_peer_gone_works_on_a_descriptor_above_fd_setsize():
+    """#516: `select.select` raises ValueError for a descriptor at or above
+    1024, which the listen handler read as a disconnect. The check must
+    still answer correctly there.
+
+    Revert-check: go back to `select.select` and this raises ValueError.
+    """
+    resource = pytest.importorskip("resource")
+    fcntl = pytest.importorskip("fcntl")
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = 1100
+    # Room for F_DUPFD to skip past descriptors already open near the target.
+    need = target + 64
+    if hard != resource.RLIM_INFINITY and hard < need:
+        pytest.skip("the descriptor limit cannot reach the test range")
+    if soft != resource.RLIM_INFINITY and soft < need:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (need, hard))
+    a = b = high = None
+    try:
+        a, b = socket.socketpair()
+        # The lowest UNUSED descriptor at or above the target: dup2 would
+        # silently close one another part of the process holds.
+        high = socket.socket(fileno=fcntl.fcntl(a.fileno(), fcntl.F_DUPFD, target))
+        assert high.fileno() >= 1024
+        handler = types.SimpleNamespace(connection=high)
+        assert server._Handler._peer_gone(handler) is False
+        b.close()
+        assert server._Handler._peer_gone(handler) is True
+    finally:
+        for sock in (high, a, b):
+            if sock is not None:
+                sock.close()
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))

@@ -7187,9 +7187,20 @@ class _Handler(BaseHTTPRequestHandler):
 
         Fails SAFE in the other direction too: any socket error here
         means the connection is unusable, which is the same conclusion.
+
+        `select.poll` where it exists (#516): `select.select` raises
+        ValueError for a descriptor at or above FD_SETSIZE (1024), and the
+        listen handler reads ValueError as a disconnect, so a stream whose
+        client socket got such a descriptor number was closed right after
+        its ack. `select.select` stays as the fallback where poll is missing.
         """
         try:
-            ready, _, _ = select.select([self.connection], [], [], 0)
+            if hasattr(select, "poll"):
+                poller = select.poll()
+                poller.register(self.connection, select.POLLIN)
+                ready = bool(poller.poll(0))
+            else:
+                ready = bool(select.select([self.connection], [], [], 0)[0])
             if not ready:
                 return False
             return self.connection.recv(1, socket.MSG_PEEK) == b""
