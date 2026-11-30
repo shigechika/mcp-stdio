@@ -98,12 +98,14 @@ _SERVE_TOKEN_ENV = "MCP_STDIO_SERVE_TOKEN"
 # also accepts "+10", "1_0" and non-ASCII digits, which a proxy in front
 # would read differently.
 _ASCII_DIGITS_RE = re.compile(r"[0-9]+")
-_HEX_DIGITS_RE = re.compile(rb"[0-9A-Fa-f]+")
+_CHUNK_SIZE_LINE_RE = re.compile(rb"([0-9A-Fa-f]+)(?:[ \t]*;[^\r\n]*)?\r\n")
+_BODY_READ_PIECE = 64 * 1024
 _CHUNK_LINE_MAX = 8192  # a chunk-size line or a trailer field line
 _CHUNK_TRAILER_MAX_LINES = 64
 # 18 decimal digits is just under 10**18 bytes, far past any body this
 # gateway reads and well inside int()'s default conversion limit; 15 hex
-# digits keep a chunk size below 2**60, inside sys.maxsize for rfile.read().
+# digits keep a chunk size below 2**60. Bodies are read in pieces
+# (_read_exact), so neither size is ever allocated up front.
 _MAX_LENGTH_DIGITS = 18
 _MAX_CHUNK_SIZE_HEX_DIGITS = 15
 
@@ -522,8 +524,9 @@ _MODERN_CHILD_HANDSHAKE_VERSION = "2025-06-18"
 _DEFAULT_CACHE_TTL_MS = 60000
 _CACHE_SCOPE = "private"
 
-# --max-message-size (#416, CWE-770): caps the declared Content-Length this
-# gateway will read into memory for one request body, so a client cannot
+# --max-message-size (#416, CWE-770): caps the declared Content-Length (and
+# the decoded total of a chunked body) this gateway will read into memory
+# for one request body, so a client cannot
 # make it allocate an arbitrary amount of memory just by declaring a huge
 # body. Same 10 MiB default as the client-side relay's matching cap
 # (relay.py's _DEFAULT_MAX_MESSAGE_SIZE) — kept as an independent constant
@@ -7681,8 +7684,12 @@ class _Handler(BaseHTTPRequestHandler):
         connection must not be reused: its bytes would be read as the next
         request.
         """
+        # "Connection: close" tells a pipelining client up front (and
+        # send_header sets close_connection from it as well).
         self.close_connection = True
-        self._send_json(status, _error_body(message))
+        self._send_json(
+            status, _error_body(message), extra_headers={"Connection": "close"}
+        )
 
     def _too_large(self) -> None:
         # #416, RFC 9110 §15.5.14 "Content Too Large". Closed rather than
@@ -7717,9 +7724,19 @@ class _Handler(BaseHTTPRequestHandler):
                 )
                 return None
             codings = [c.strip().lower() for line in te_lines for c in line.split(",")]
+            if codings[-1] != "chunked" or codings.count("chunked") != 1:
+                # §6.3 item 4: chunked must be the final coding, applied
+                # once, or the length cannot be determined.
+                self._framing_error(400, "invalid Transfer-Encoding")
+                return None
             if codings != ["chunked"]:
+                # A coding before chunked that this gateway cannot decode.
                 self._framing_error(501, "unsupported Transfer-Encoding")
                 return None
+            if self.request_version == "HTTP/1.0":
+                # §6.1: Transfer-Encoding in an HTTP/1.0 message is faulty
+                # framing; the connection closes after the response.
+                self.close_connection = True
             return self._read_chunked_body()
         length = 0
         if cl_lines:
@@ -7744,7 +7761,27 @@ class _Handler(BaseHTTPRequestHandler):
         if self.max_message_size > 0 and length > self.max_message_size:
             self._too_large()
             return None
-        return self.rfile.read(length) if length > 0 else b""
+        data = self._read_exact(length)
+        if data is None:
+            self._framing_error(400, "request body shorter than Content-Length")
+        return data
+
+    def _read_exact(self, n: int) -> bytes | None:
+        """Read exactly ``n`` body bytes, or return None if the peer stops.
+
+        Read in bounded pieces: ``rfile.read(n)`` reserves ``n`` bytes up
+        front, so with the cap disabled a huge declared size would raise
+        MemoryError before any byte arrived.
+        """
+        if n <= 0:
+            return b""
+        buf = bytearray()
+        while len(buf) < n:
+            piece = self.rfile.read(min(n - len(buf), _BODY_READ_PIECE))
+            if not piece:
+                return None
+            buf += piece
+        return bytes(buf)
 
     def _read_chunked_body(self) -> bytes | None:
         """Decode a ``chunked`` body (RFC 9112 §7.1), or answer and return None.
@@ -7760,13 +7797,19 @@ class _Handler(BaseHTTPRequestHandler):
         body = bytearray()
         while True:
             line = self.rfile.readline(_CHUNK_LINE_MAX + 1)
-            if len(line) > _CHUNK_LINE_MAX or not line.endswith(b"\r\n"):
+            # The whole line must be chunk-size [BWS ";" ext] CRLF, with
+            # 1*HEXDIG and nothing around it: a leading space or a bare CR
+            # read loosely here but strictly by a proxy is exactly how two
+            # parsers end up disagreeing on where the body ends.
+            match = (
+                _CHUNK_SIZE_LINE_RE.fullmatch(line)
+                if len(line) <= _CHUNK_LINE_MAX
+                else None
+            )
+            if match is None:
                 self._framing_error(400, "malformed chunked body")
                 return None
-            size_text = line.split(b";", 1)[0].strip().lstrip(b"0") or b"0"
-            if not _HEX_DIGITS_RE.fullmatch(size_text):
-                self._framing_error(400, "malformed chunked body")
-                return None
+            size_text = match.group(1).lstrip(b"0") or b"0"
             if len(size_text) > _MAX_CHUNK_SIZE_HEX_DIGITS:
                 if cap > 0:
                     self._too_large()
@@ -7779,12 +7822,14 @@ class _Handler(BaseHTTPRequestHandler):
             if cap > 0 and len(body) + size > cap:
                 self._too_large()
                 return None
-            data = self.rfile.read(size)
-            if len(data) != size or self.rfile.read(2) != b"\r\n":
+            data = self._read_exact(size)
+            if data is None or self.rfile.read(2) != b"\r\n":
                 self._framing_error(400, "malformed chunked body")
                 return None
             body += data
-        for _ in range(_CHUNK_TRAILER_MAX_LINES):
+        # Up to _CHUNK_TRAILER_MAX_LINES fields, plus the blank line that
+        # ends the section.
+        for _ in range(_CHUNK_TRAILER_MAX_LINES + 1):
             line = self.rfile.readline(_CHUNK_LINE_MAX + 1)
             if len(line) > _CHUNK_LINE_MAX or not line.endswith(b"\r\n"):
                 break
@@ -7798,8 +7843,9 @@ class _Handler(BaseHTTPRequestHandler):
         still in the socket and would be read as the next request, so the
         connection is closed after this response instead of reused."""
         if self.headers.get_all("Transfer-Encoding") or any(
-            v.strip() not in ("", "0")
-            for v in self.headers.get_all("Content-Length") or []
+            v.strip().lstrip("0")  # "0" and "00" both declare no body
+            for line in self.headers.get_all("Content-Length") or []
+            for v in line.split(",")
         ):
             self.close_connection = True
 
@@ -8618,7 +8664,8 @@ def serve_main(argv: list[str]) -> None:
         metavar="BYTES",
         help=(
             "Reject a request whose declared Content-Length exceeds this "
-            "many bytes with 413, before reading any of the body "
+            "many bytes with 413, before reading any of the body (a chunked "
+            "body is refused once its decoded total passes it) "
             f"(default: {_DEFAULT_MAX_MESSAGE_SIZE}, 10 MiB; 0 disables the "
             "cap). Bounds how much memory one oversized request body can "
             "make the gateway allocate (#416)."

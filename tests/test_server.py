@@ -4443,7 +4443,9 @@ class TestRequestBodyFraming:
         [
             ("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", b"400"),
             ("Transfer-Encoding: gzip, chunked\r\n", b"501"),
-            ("Transfer-Encoding: identity\r\n", b"501"),
+            ("Transfer-Encoding: identity\r\n", b"400"),
+            ("Transfer-Encoding: chunked, chunked\r\n", b"400"),
+            ("Transfer-Encoding: chunked, gzip\r\n", b"400"),
             ("Content-Length: +10\r\n", b"400"),
             ("Content-Length: 1_0\r\n", b"400"),
             ("Content-Length: 10\r\nContent-Length: 11\r\n", b"400"),
@@ -4461,6 +4463,26 @@ class TestRequestBodyFraming:
         # The leftover bytes must never be read as a request.
         assert responses[1:] in ([], [b""])
 
+    def test_framing_errors_say_connection_close(self, gateway):
+        url, _ = gateway
+        resp = _raw_http(url, _post_head(url, "Content-Length: +1\r\n") + b"x")[0]
+        assert b"connection: close" in resp.lower()
+
+    def test_chunked_on_http_1_0_closes_the_connection(self, gateway):
+        """RFC 9112 §6.1: Transfer-Encoding in an HTTP/1.0 message is faulty
+        framing; it is decoded but the connection is not reused."""
+        url, _ = gateway
+        head = _post_head(
+            url, "Connection: keep-alive\r\nTransfer-Encoding: chunked\r\n"
+        ).replace(b"HTTP/1.1", b"HTTP/1.0", 1)
+        first = head + _chunked(_INIT_BODY.encode())
+        second = _post_head(url, f"Content-Length: {len(_INIT_BODY)}\r\n") + (
+            _INIT_BODY.encode()
+        )
+        responses = _raw_http(url, first + second, read_two=True)
+        assert responses[0].split(b" ", 2)[1] == b"200"
+        assert responses[1:] in ([], [b""])
+
     def test_identical_repeated_content_length_is_accepted(self, gateway):
         """RFC 9112 §6.3 item 5: identical values may be treated as one."""
         url, _ = gateway
@@ -4476,6 +4498,10 @@ class TestRequestBodyFraming:
             b"zz\r\nabc\r\n0\r\n\r\n",  # not hex
             b"3\nabc\r\n0\r\n\r\n",  # bare LF after the size
             b"3\r\nabc\r\n0\r\n\n",  # bare LF ending the body
+            b"3\r\nabc\r\n\r\n\r\n",  # no digits read as the last chunk
+            b"3\r\nabc\r\n;ext\r\n\r\n",  # an extension without a size
+            b" 3\r\nabc\r\n0\r\n\r\n",  # leading space
+            b"3\r\r\nabc\r\n0\r\n\r\n",  # bare CR before CRLF
         ],
     )
     def test_a_malformed_chunk_is_refused(self, gateway, body):
@@ -4491,12 +4517,62 @@ class TestRequestBodyFraming:
         assert _raw_http(url, request)[0].split(b" ", 2)[1] == b"413"
 
     def test_a_content_length_with_too_many_digits_gets_an_answer(self, gateway):
-        """Past int()'s conversion limit the old code raised before
-        answering; it must get an HTTP response and the connection closed."""
+        """A Content-Length past int()'s conversion limit is refused by its
+        digit count before conversion, with an HTTP response and a close."""
         url, _ = gateway
         request = _post_head(url, "Content-Length: " + "9" * 5000 + "\r\n")
-        status = _raw_http(url, request)[0].split(b" ", 2)[1]
-        assert status in (b"400", b"413")
+        follow = _post_head(url, f"Content-Length: {len(_INIT_BODY)}\r\n")
+        responses = _raw_http(
+            url, request + follow + _INIT_BODY.encode(), read_two=True
+        )
+        assert responses[0].split(b" ", 2)[1] in (b"400", b"413")
+        assert responses[1:] in ([], [b""])  # closed, not reused
+
+    def test_sixty_four_trailer_fields_are_accepted(self, gateway):
+        url, _ = gateway
+        trailers = b"".join(f"X-T{i}: v\r\n".encode() for i in range(64))
+        body = _INIT_BODY.encode()
+        request = (
+            _post_head(url, "Transfer-Encoding: chunked\r\n")
+            + f"{len(body):x}\r\n".encode()
+            + body
+            + b"\r\n0\r\n"
+            + trailers
+            + b"\r\n"
+        )
+        assert _raw_http(url, request)[0].startswith(b"HTTP/1.1 200")
+
+    def test_a_short_body_is_refused(self, gateway):
+        """A peer that declares more than it sends and half-closes must not
+        get its truncated body dispatched."""
+        import socket
+        from urllib.parse import urlsplit
+
+        url, _ = gateway
+        body = _INIT_BODY.encode()
+        parts = urlsplit(url)
+        with socket.create_connection((parts.hostname, parts.port), timeout=10) as s:
+            s.sendall(_post_head(url, f"Content-Length: {len(body) + 1}\r\n") + body)
+            s.shutdown(socket.SHUT_WR)
+            data = s.makefile("rb").read()
+        assert data.split(b" ", 2)[1] == b"400"
+
+    def test_a_bodyless_delete_with_content_length_00_keeps_the_connection(
+        self, gateway
+    ):
+        from urllib.parse import urlsplit
+
+        url, _ = gateway
+        parts = urlsplit(url)
+        delete = (
+            f"DELETE {parts.path} HTTP/1.1\r\nHost: {parts.netloc}\r\n"
+            "Content-Length: 00\r\n\r\n"
+        ).encode()
+        follow = _post_head(url, f"Content-Length: {len(_INIT_BODY)}\r\n") + (
+            _INIT_BODY.encode()
+        )
+        responses = _raw_http(url, delete + follow, read_two=True)
+        assert len(responses) == 2 and responses[1].startswith(b"HTTP/1.1 200")
 
 
 class TestChunkedBodyCap:

@@ -385,7 +385,8 @@ not pin a slot; `0` = disabled, the default), and `--max-sessions-per-owner N`
 reclaiming ghosts left by a client that reconnects without `DELETE`; `0` =
 disabled, the default; static-token and open-gateway sessions are exempt);
 `--max-message-size BYTES` (reject a request whose declared `Content-Length`
-exceeds this with `413`, before reading any of the body; default 10 MiB,
+exceeds this with `413`, before reading any of the body, or a chunked body
+once its decoded total passes it; default 10 MiB,
 `0` disables the cap; #416); `--user-env VAR` (inject the authenticated principal into each spawned
 child's environment under this name, so a multi-user-aware backend can read
 its caller's identity without its own OAuth stack — requires
