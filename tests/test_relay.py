@@ -18674,7 +18674,25 @@ class TestStripListenSubscriptionId:
         }
 
 
-_DEEP_JSON = "[" * 100_000 + "]" * 100_000
+_DEEP_JSON = "[" * 2000 + "]" * 2000
+
+
+@pytest.fixture
+def _deep_json_raises(monkeypatch):
+    """Make ``json.loads`` refuse _DEEP_JSON with RecursionError everywhere.
+
+    CPython up to 3.13 already does (the C scanner honours the recursion
+    limit); 3.14+ guards the C stack instead and may parse it, so the
+    refusal is pinned here to keep the tests independent of the version.
+    """
+    real = json.loads
+
+    def loads(s, *args, **kwargs):
+        if isinstance(s, str) and "[" * 1500 in s:
+            raise RecursionError("maximum recursion depth exceeded (pinned)")
+        return real(s, *args, **kwargs)
+
+    monkeypatch.setattr(json, "loads", loads)
 
 
 @pytest.fixture
@@ -18696,11 +18714,13 @@ class TestDeeplyNestedJson:
     to replay it, the legacy SSE reader treats it as a broken stream, and
     ``_post_parsed`` lets the error end the request (no extra POST)."""
 
-    def test_helpers_treat_it_as_unparseable(self, capsys):
+    def test_helpers_treat_it_as_unparseable(self, capsys, _deep_json_raises):
         assert _extract_method_and_name(_DEEP_JSON) == (None, None)
         assert _extract_response_id(_DEEP_JSON) is None
 
-    def test_emit_drops_a_message_too_deep_to_inspect(self, capsys, _int_digit_limit):
+    def test_emit_drops_a_message_too_deep_to_inspect(
+        self, capsys, _int_digit_limit, _deep_json_raises
+    ):
         """The cancel filter cannot read it and the answered-checks will
         owe the client an error, so forwarding it would answer the id
         twice (or leak a cancelled id's late response)."""
@@ -18716,7 +18736,9 @@ class TestDeeplyNestedJson:
         assert captured.out == ""
         assert "too large or deeply nested" in captured.err
 
-    def test_a_deep_response_gets_exactly_one_answer(self, httpx_mock, capsys):
+    def test_a_deep_response_gets_exactly_one_answer(
+        self, httpx_mock, capsys, _deep_json_raises
+    ):
         """End to end: the deep response is dropped and the id gets the one
         synthesized "ended without a response" error, never two answers."""
         deep = '{"jsonrpc":"2.0","id":1,"result":' + _DEEP_JSON + "}"
@@ -18732,7 +18754,9 @@ class TestDeeplyNestedJson:
         assert len(lines) == 1
         assert lines[0]["id"] == 1 and "error" in lines[0]
 
-    def test_legacy_sse_reader_answers_pending_ids_on_a_deep_reply(self, httpx_mock):
+    def test_legacy_sse_reader_answers_pending_ids_on_a_deep_reply(
+        self, httpx_mock, _deep_json_raises
+    ):
         """On the long-lived legacy GET stream nothing else would answer a
         dropped reply's request, so the reader treats the frame as a broken
         stream: pending ids get the usual -32000 instead of hanging."""
@@ -18761,7 +18785,7 @@ class TestDeeplyNestedJson:
         assert len(lines) == 1
         assert lines[0]["id"] == 7 and lines[0]["error"]["code"] == -32000
 
-    def test_a_deeply_nested_request_is_not_replay_safe(self):
+    def test_a_deeply_nested_request_is_not_replay_safe(self, _deep_json_raises):
         """Valid JSON the server may have run must never be replayed just
         because it is too deep for this parser (a tools/call could run
         twice)."""
@@ -18783,7 +18807,9 @@ class TestDeeplyNestedJson:
         )
         assert _replay_safe(line) is False
 
-    def test_listen_stream_survives_a_deeply_nested_frame(self, httpx_mock):
+    def test_listen_stream_survives_a_deeply_nested_frame(
+        self, httpx_mock, _deep_json_raises
+    ):
         """A server must not end the listen thread with one nested frame:
         before the fix the RecursionError reached the loop's
         ``except RuntimeError`` arm and was re-raised."""
