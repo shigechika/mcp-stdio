@@ -4362,6 +4362,167 @@ class TestMaxMessageSize:
         assert sid
 
 
+# --- Request body framing (RFC 9112 §6, §7.1) ---
+
+
+_INIT_BODY = json.dumps({"jsonrpc": "2.0", "id": "init", "method": "initialize"})
+
+
+def _raw_http(url: str, request: bytes, *, read_two: bool = False) -> list[bytes]:
+    """Send raw bytes on one connection and return the response(s) read.
+
+    Each response is read by its Content-Length. With ``read_two`` a second
+    response on the same connection is read too; an empty entry means the
+    server closed the connection instead.
+    """
+    import socket
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    with socket.create_connection((parts.hostname, parts.port), timeout=10) as sock:
+        sock.sendall(request)
+        reader = sock.makefile("rb")
+        out = []
+        for _ in range(2 if read_two else 1):
+            head = b""
+            while not head.endswith(b"\r\n\r\n"):
+                byte = reader.read(1)
+                if not byte:
+                    break
+                head += byte
+            if not head:
+                out.append(b"")
+                break
+            length = 0
+            for line in head.split(b"\r\n"):
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":", 1)[1])
+            out.append(head + reader.read(length))
+        return out
+
+
+def _post_head(url: str, extra: str) -> bytes:
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    return (
+        f"POST {parts.path} HTTP/1.1\r\nHost: {parts.netloc}\r\n"
+        f"Content-Type: application/json\r\n"
+        f"Accept: application/json, text/event-stream\r\n{extra}\r\n"
+    ).encode()
+
+
+def _chunked(body: bytes, size: int = 7) -> bytes:
+    out = b""
+    for i in range(0, len(body), size):
+        piece = body[i : i + size]
+        out += f"{len(piece):x};ext=1\r\n".encode() + piece + b"\r\n"
+    return out + b"0\r\nX-Trailer: ok\r\n\r\n"
+
+
+class TestRequestBodyFraming:
+    def test_a_chunked_body_is_decoded_and_the_connection_reused(self, gateway):
+        """Every HTTP/1.1 recipient must parse chunked (RFC 9112 §7.1).
+        The old code read it as length 0 and left the body in the socket,
+        where it was read as the next request."""
+        url, _ = gateway
+        first = _post_head(url, "Transfer-Encoding: chunked\r\n") + _chunked(
+            _INIT_BODY.encode()
+        )
+        second = _post_head(url, f"Content-Length: {len(_INIT_BODY)}\r\n") + (
+            _INIT_BODY.encode()
+        )
+        responses = _raw_http(url, first + second, read_two=True)
+        assert len(responses) == 2
+        for resp in responses:
+            assert resp.startswith(b"HTTP/1.1 200"), resp[:200]
+            assert b"mcp-session-id" in resp.lower()
+
+    @pytest.mark.parametrize(
+        "extra, status",
+        [
+            ("Transfer-Encoding: chunked\r\nContent-Length: 5\r\n", b"400"),
+            ("Transfer-Encoding: gzip, chunked\r\n", b"501"),
+            ("Transfer-Encoding: identity\r\n", b"501"),
+            ("Content-Length: +10\r\n", b"400"),
+            ("Content-Length: 1_0\r\n", b"400"),
+            ("Content-Length: 10\r\nContent-Length: 11\r\n", b"400"),
+            ("Content-Length: 10, 11\r\n", b"400"),
+        ],
+    )
+    def test_an_ambiguous_body_length_is_refused_and_closed(
+        self, gateway, extra, status
+    ):
+        url, _ = gateway
+        responses = _raw_http(
+            url, _post_head(url, extra) + b"0123456789" * 3, read_two=True
+        )
+        assert responses[0].split(b" ", 2)[1] == status, responses[0][:200]
+        # The leftover bytes must never be read as a request.
+        assert responses[1:] in ([], [b""])
+
+    def test_identical_repeated_content_length_is_accepted(self, gateway):
+        """RFC 9112 §6.3 item 5: identical values may be treated as one."""
+        url, _ = gateway
+        n = len(_INIT_BODY)
+        request = _post_head(url, f"Content-Length: {n}\r\nContent-Length: {n}\r\n") + (
+            _INIT_BODY.encode()
+        )
+        assert _raw_http(url, request)[0].startswith(b"HTTP/1.1 200")
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            b"zz\r\nabc\r\n0\r\n\r\n",  # not hex
+            b"3\nabc\r\n0\r\n\r\n",  # bare LF after the size
+            b"3\r\nabc\r\n0\r\n\n",  # bare LF ending the body
+        ],
+    )
+    def test_a_malformed_chunk_is_refused(self, gateway, body):
+        url, _ = gateway
+        request = _post_head(url, "Transfer-Encoding: chunked\r\n") + body
+        assert _raw_http(url, request)[0].split(b" ", 2)[1] == b"400"
+
+    def test_an_absurd_chunk_size_gets_413_under_the_default_cap(self, gateway):
+        url, _ = gateway
+        request = _post_head(url, "Transfer-Encoding: chunked\r\n") + (
+            b"1" + b"0" * 20 + b"\r\nabc\r\n0\r\n\r\n"
+        )
+        assert _raw_http(url, request)[0].split(b" ", 2)[1] == b"413"
+
+    def test_a_content_length_with_too_many_digits_gets_an_answer(self, gateway):
+        """Past int()'s conversion limit the old code raised before
+        answering; it must get an HTTP response and the connection closed."""
+        url, _ = gateway
+        request = _post_head(url, "Content-Length: " + "9" * 5000 + "\r\n")
+        status = _raw_http(url, request)[0].split(b" ", 2)[1]
+        assert status in (b"400", b"413")
+
+
+class TestChunkedBodyCap:
+    @pytest.fixture()
+    def capped(self):
+        httpd, registry = server.build_server(
+            _BACKEND, host="127.0.0.1", port=0, max_message_size=10
+        )
+        host, port = httpd.server_address[0], httpd.server_address[1]
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://{host}:{port}/mcp"
+        finally:
+            httpd.shutdown()
+            registry.shutdown_all()
+            httpd.modern_pool.shutdown_all()
+            httpd.server_close()
+
+    def test_a_chunked_body_over_the_cap_gets_413(self, capped):
+        request = _post_head(capped, "Transfer-Encoding: chunked\r\n") + _chunked(
+            _INIT_BODY.encode()
+        )
+        assert _raw_http(capped, request)[0].split(b" ", 2)[1] == b"413"
+
+
 # --- #449: Origin validation (DNS rebinding) ---
 
 

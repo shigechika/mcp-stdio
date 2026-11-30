@@ -94,6 +94,19 @@ _SERVE_TOKEN_ENV = "MCP_STDIO_SERVE_TOKEN"
 # which is why CodeQL alert #9 (py/http-response-splitting on the
 # WWW-Authenticate header built from this value) was dismissed as a false
 # positive.
+# Request body framing (RFC 9112 §6, §7.1). ASCII digits only: ``int()``
+# also accepts "+10", "1_0" and non-ASCII digits, which a proxy in front
+# would read differently.
+_ASCII_DIGITS_RE = re.compile(r"[0-9]+")
+_HEX_DIGITS_RE = re.compile(rb"[0-9A-Fa-f]+")
+_CHUNK_LINE_MAX = 8192  # a chunk-size line or a trailer field line
+_CHUNK_TRAILER_MAX_LINES = 64
+# 18 decimal digits is just under 10**18 bytes, far past any body this
+# gateway reads and well inside int()'s default conversion limit; 15 hex
+# digits keep a chunk size below 2**60, inside sys.maxsize for rfile.read().
+_MAX_LENGTH_DIGITS = 18
+_MAX_CHUNK_SIZE_HEX_DIGITS = 15
+
 _HOST_ALLOWED = set(
     "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-:[]"
 )
@@ -7661,6 +7674,135 @@ class _Handler(BaseHTTPRequestHandler):
                 backend.mrtr_end_dispatch()
             self.modern_pool.release(pool_entry)
 
+    def _framing_error(self, status: int, message: str) -> None:
+        """Answer a request whose body cannot be delimited, and close.
+
+        The body (or what is left of it) is still in the socket, so the
+        connection must not be reused: its bytes would be read as the next
+        request.
+        """
+        self.close_connection = True
+        self._send_json(status, _error_body(message))
+
+    def _too_large(self) -> None:
+        # #416, RFC 9110 §15.5.14 "Content Too Large". Closed rather than
+        # reused: the rest of the oversized body is still unread.
+        self._framing_error(
+            413,
+            f"request body exceeds --max-message-size ({self.max_message_size} bytes)",
+        )
+
+    def _read_request_body(self) -> bytes | None:
+        """Read the request body per RFC 9112 §6, or answer and return None.
+
+        - ``Transfer-Encoding`` overrides ``Content-Length`` (§6.3), and a
+          message carrying both is how request smuggling starts, so it is
+          refused with 400. Only ``chunked`` is understood, which every
+          HTTP/1.1 recipient must parse (§7.1); any other coding gets 501
+          (§6.1).
+        - ``Content-Length`` must be 1*DIGIT (RFC 9110 §8.6). Several values
+          are accepted only when they are identical (§6.3 item 5); differing
+          or malformed values get 400.
+        - ``--max-message-size`` is enforced on the declared length before
+          reading a byte (#416), and on the running total of a chunked body.
+
+        Every error closes the connection.
+        """
+        te_lines = self.headers.get_all("Transfer-Encoding") or []
+        cl_lines = self.headers.get_all("Content-Length") or []
+        if te_lines:
+            if cl_lines:
+                self._framing_error(
+                    400, "request has both Transfer-Encoding and Content-Length"
+                )
+                return None
+            codings = [c.strip().lower() for line in te_lines for c in line.split(",")]
+            if codings != ["chunked"]:
+                self._framing_error(501, "unsupported Transfer-Encoding")
+                return None
+            return self._read_chunked_body()
+        length = 0
+        if cl_lines:
+            values = {v.strip() for line in cl_lines for v in line.split(",")}
+            value = next(iter(values))
+            if len(values) != 1 or not _ASCII_DIGITS_RE.fullmatch(value):
+                self._framing_error(400, "invalid Content-Length")
+                return None
+            digits = value.lstrip("0") or "0"
+            if len(digits) > _MAX_LENGTH_DIGITS:
+                # Too many digits for any body this gateway would read (and
+                # past what int() converts by default): refuse before
+                # converting it.
+                if self.max_message_size > 0:
+                    self._too_large()
+                else:
+                    self._framing_error(400, "invalid Content-Length")
+                return None
+            length = int(digits)
+        # Checked on the DECLARED length, before reading a single byte:
+        # draining first would allocate the very memory the cap bounds.
+        if self.max_message_size > 0 and length > self.max_message_size:
+            self._too_large()
+            return None
+        return self.rfile.read(length) if length > 0 else b""
+
+    def _read_chunked_body(self) -> bytes | None:
+        """Decode a ``chunked`` body (RFC 9112 §7.1), or answer and return None.
+
+        Chunk extensions are ignored and the trailer section is read and
+        discarded (§7.1.1, §7.1.2). Every line must end in CRLF, as the
+        chunked grammar requires. Line lengths, the trailer count and the
+        chunk-size digits are bounded, and the decoded total by
+        ``--max-message-size``. The body accumulates in one ``bytearray``,
+        so many tiny chunks cost no more memory than their bytes.
+        """
+        cap = self.max_message_size
+        body = bytearray()
+        while True:
+            line = self.rfile.readline(_CHUNK_LINE_MAX + 1)
+            if len(line) > _CHUNK_LINE_MAX or not line.endswith(b"\r\n"):
+                self._framing_error(400, "malformed chunked body")
+                return None
+            size_text = line.split(b";", 1)[0].strip().lstrip(b"0") or b"0"
+            if not _HEX_DIGITS_RE.fullmatch(size_text):
+                self._framing_error(400, "malformed chunked body")
+                return None
+            if len(size_text) > _MAX_CHUNK_SIZE_HEX_DIGITS:
+                if cap > 0:
+                    self._too_large()
+                else:
+                    self._framing_error(400, "chunk too large")
+                return None
+            size = int(size_text, 16)
+            if size == 0:
+                break
+            if cap > 0 and len(body) + size > cap:
+                self._too_large()
+                return None
+            data = self.rfile.read(size)
+            if len(data) != size or self.rfile.read(2) != b"\r\n":
+                self._framing_error(400, "malformed chunked body")
+                return None
+            body += data
+        for _ in range(_CHUNK_TRAILER_MAX_LINES):
+            line = self.rfile.readline(_CHUNK_LINE_MAX + 1)
+            if len(line) > _CHUNK_LINE_MAX or not line.endswith(b"\r\n"):
+                break
+            if line == b"\r\n":
+                return bytes(body)
+        self._framing_error(400, "malformed chunked trailer section")
+        return None
+
+    def _close_if_request_has_body(self) -> None:
+        """GET / DELETE never read a body; if one was sent, its bytes are
+        still in the socket and would be read as the next request, so the
+        connection is closed after this response instead of reused."""
+        if self.headers.get_all("Transfer-Encoding") or any(
+            v.strip() not in ("", "0")
+            for v in self.headers.get_all("Content-Length") or []
+        ):
+            self.close_connection = True
+
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         # Reset the per-request session id (the handler instance is reused
         # across keep-alive requests); responses before resolution omit it.
@@ -7675,34 +7817,9 @@ class _Handler(BaseHTTPRequestHandler):
         # parse those leftover bytes as the next request line ("Bad request
         # syntax"). So the path / parse-error branches below run only after the
         # body is consumed.
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if length < 0:
-                raise ValueError
-        except ValueError:
-            # Unknown body length -> we cannot safely drain it; don't reuse the
-            # connection.
-            self.close_connection = True
-            self._send_json(400, _error_body("invalid Content-Length"))
-            return
-        # #416: reject an oversized body by its DECLARED length, before
-        # reading a single byte of it — draining it first (to keep the
-        # connection alive for the next request, the usual rule above)
-        # would defeat the cap by allocating the very memory it exists to
-        # bound. RFC 9110 §15.5.14 "Content Too Large"; the connection is
-        # closed rather than reused since the client's oversized body is
-        # still sitting unread in the socket.
-        if self.max_message_size > 0 and length > self.max_message_size:
-            self.close_connection = True
-            self._send_json(
-                413,
-                _error_body(
-                    f"request body exceeds --max-message-size "
-                    f"({self.max_message_size} bytes)"
-                ),
-            )
-            return
-        raw = self.rfile.read(length) if length > 0 else b""
+        raw = self._read_request_body()
+        if raw is None:
+            return  # the error response is sent and the connection closes
         if self.oauth is not None:
             # AS POST endpoints (DCR + token) bootstrap the token, exempt from
             # the RS gate. Match by EXACT path under the issuer prefix (empty for
@@ -7889,6 +8006,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         self._session_id = None
+        self._close_if_request_has_body()
         if self._reject_bad_origin():
             return
         path = self.path.split("?", 1)[0]
@@ -7994,6 +8112,7 @@ class _Handler(BaseHTTPRequestHandler):
         # MCP clients DELETE the endpoint to terminate a session (spec item 5).
         # Tear down that session's backend child.
         self._session_id = None
+        self._close_if_request_has_body()
         if self._reject_bad_origin():
             return
         if self._wrong_path():
