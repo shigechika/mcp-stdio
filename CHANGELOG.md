@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.8](https://github.com/shigechika/mcp-stdio/compare/v0.46.7...v0.46.8) (2026-11-30)
+
+
+### Bug Fixes
+
+* **oauth:** compare the token response media type case-insensitively ([#529](https://github.com/shigechika/mcp-stdio/issues/529)) ([be76680](https://github.com/shigechika/mcp-stdio/commit/be7668078d8c4f2aace28695331c9a4cf36cbc33))
+
 ## [0.46.7](https://github.com/shigechika/mcp-stdio/compare/v0.46.6...v0.46.7) (2026-11-30)
 
 
