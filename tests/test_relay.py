@@ -86,6 +86,7 @@ from mcp_stdio.relay import (
     _parse_streamable_response,
     _parse_www_authenticate_scope,
     _post_and_stream,
+    _post_parsed,
     _probe_protocol_era,
     _read_bounded,
     _replay_safe,
@@ -562,6 +563,70 @@ class TestReplaySafe:
 
 
 # --- _post_and_stream ---
+
+
+class TestMixedCaseSseContentType:
+    """Media types are case-insensitive (RFC 9110 §8.3.1): the dispatch
+    helpers read ``Text/Event-Stream`` as SSE, like the modern detection
+    sites already do through ``_is_sse_response``."""
+
+    URL = "https://example.com/mcp"
+    CT = {"content-type": "Text/Event-Stream; charset=utf-8"}
+
+    def test_post_and_stream(self, httpx_mock, capsys):
+        response = '{"jsonrpc":"2.0","id":1,"result":{}}'
+        httpx_mock.add_response(
+            stream=IteratorStream([f"data: {response}\n\n".encode()]),
+            headers=self.CT,
+        )
+        with httpx.Client() as client:
+            result = _post_and_stream(client, self.URL, '{"id":1}', {}, 1)
+        assert result is not None and result.status_code == 200
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x]
+        assert lines == [json.loads(response)]
+
+    def test_sse_named_only_in_a_parameter_stays_json(self, httpx_mock, capsys):
+        """Only the type/subtype decides: a JSON reply whose parameter
+        mentions text/event-stream must not be parsed as SSE."""
+        response = {"jsonrpc": "2.0", "id": 1, "result": {}}
+        httpx_mock.add_response(
+            json=response,
+            headers={
+                "content-type": (
+                    'application/json; profile="https://example.com/Text/Event-Stream"'
+                )
+            },
+        )
+        with httpx.Client() as client:
+            result = _post_and_stream(client, self.URL, '{"id":1}', {}, 1)
+        assert result is not None and result.status_code == 200
+        lines = [json.loads(x) for x in capsys.readouterr().out.splitlines() if x]
+        assert lines == [response]
+
+    def test_post_parsed(self, httpx_mock):
+        response = '{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}'
+        httpx_mock.add_response(
+            stream=IteratorStream([f"data: {response}\n\n".encode()]),
+            headers=self.CT,
+        )
+        with httpx.Client() as client:
+            parsed, stream = _post_parsed(client, self.URL, '{"id":1}', {}, 1)
+        assert parsed == json.loads(response)
+        assert stream is not None and stream.status_code == 200
+
+    def test_reinitialize(self, httpx_mock):
+        init = '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2025-06-18"}}'
+        httpx_mock.add_response(
+            text=f"event: message\ndata: {init}\n\n",
+            headers={**self.CT, "mcp-session-id": "sess-new"},
+        )
+        httpx_mock.add_response(status_code=202, text="")
+        with httpx.Client() as client:
+            sid, negotiated = _reinitialize(
+                client, self.URL, {"Content-Type": "application/json"}, "2024-11-05"
+            )
+        assert sid == "sess-new"
+        assert negotiated == "2025-06-18"
 
 
 class TestPostAndStream:
