@@ -1304,6 +1304,22 @@ def _is_form_urlencoded(resp: httpx.Response) -> bool:
     return _has_media_type(resp, "application/x-www-form-urlencoded")
 
 
+def _token_body(resp: httpx.Response) -> dict[str, Any] | None:
+    """The token endpoint's body as a dict, or None when it is not one.
+
+    Reads a form-urlencoded body (first value per key) or a JSON object,
+    whatever the status, so an error code can be found in either shape.
+    """
+    try:
+        if _is_form_urlencoded(resp):
+            qs = parse_qs(resp.text, keep_blank_values=True)
+            return {k: (v[0] if v else "") for k, v in qs.items()}
+        body = resp.json()
+    except Exception:
+        return None
+    return body if isinstance(body, dict) else None
+
+
 def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:
     """Parse a token response, handling both JSON and form-urlencoded formats.
 
@@ -1320,16 +1336,8 @@ def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:
     # exactly as the HTTPStatusError did, so only the interactive auth-code
     # exchange gains the better message.
     if resp.status_code >= 400:
-        body: dict[str, Any] | None = None
-        try:
-            if _is_form_urlencoded(resp):
-                _qs = dict(parse_qs(resp.text, keep_blank_values=True))
-                body = {k: (v[0] if v else "") for k, v in _qs.items()}
-            else:
-                body = resp.json()
-        except Exception:
-            body = None
-        if isinstance(body, dict) and "error" in body:
+        body = _token_body(resp)
+        if body is not None and "error" in body:
             raise _token_error(body, resp.status_code)
 
     resp.raise_for_status()
@@ -2531,7 +2539,13 @@ def _run_device_authorization_flow(
             _poll_sleep()
             continue
 
-        if tok_resp.status_code == 200:
+        # RFC 8628 §3.5 sends authorization_pending / slow_down as a 400
+        # with a JSON body (RFC 6749 §5.2). Some servers send them on a 200,
+        # or form-urlencoded; read the error from either shape (#530), the
+        # way _parse_token_response already does on the token exchange.
+        body = _token_body(tok_resp)
+        body_error = body is not None and "error" in body and "access_token" not in body
+        if tok_resp.status_code == 200 and not body_error:
             raw = _parse_token_response(tok_resp)
             data = _token_response_to_data(
                 raw,
@@ -2555,10 +2569,8 @@ def _run_device_authorization_flow(
             log("device flow token obtained and saved")
             return data
 
-        try:
-            err = tok_resp.json().get("error", "")
-        except Exception:
-            # Non-JSON body. raise_for_status fails a 4xx/5xx; a non-compliant
+        if body is None:
+            # Neither a JSON object nor a form body. raise_for_status fails a 4xx/5xx; a non-compliant
             # 2xx-non-200 / 3xx (which raise_for_status would NOT catch, being
             # <400) would otherwise spin to the device-code deadline — fast-fail
             # it by name instead of wasting the code's whole lifetime.
@@ -2567,6 +2579,7 @@ def _run_device_authorization_flow(
                 f"Device flow failed: unexpected non-JSON HTTP "
                 f"{tok_resp.status_code} from the token endpoint"
             )
+        err = body.get("error", "")
 
         if err == "authorization_pending":
             pass
@@ -2583,13 +2596,7 @@ def _run_device_authorization_flow(
             # would otherwise no-op raise_for_status and loop).
             # Surface the AS error_description when present, mirroring the
             # _parse_token_response extraction the auth-code / refresh paths use.
-            desc = ""
-            try:
-                body = tok_resp.json()
-                if isinstance(body, dict):
-                    desc = body.get("error_description") or body.get("error") or ""
-            except Exception:
-                pass
+            desc = body.get("error_description") or body.get("error") or ""
             if desc:
                 raise RuntimeError(f"Device flow failed: {_sanitize_oauth_error(desc)}")
             tok_resp.raise_for_status()  # 4xx/5xx with no body → honest HTTP error

@@ -6377,6 +6377,91 @@ class TestDeviceAuthorizationFlow:
         assert data.refresh_token == "ref"
         assert data.client_id == "cid"
 
+    _FORM = {"content-type": "application/x-www-form-urlencoded"}
+
+    @pytest.mark.parametrize(
+        "pending",
+        [
+            {"status_code": 200, "json": {"error": "authorization_pending"}},
+            {
+                "status_code": 400,
+                "text": "error=authorization_pending",
+                "headers": _FORM,
+            },
+            {
+                "status_code": 200,
+                "text": "error=authorization_pending",
+                "headers": _FORM,
+            },
+        ],
+        ids=["200-json", "400-form", "200-form"],
+    )
+    def test_pending_in_a_non_standard_shape_keeps_polling(
+        self, httpx_mock, tmp_path, monkeypatch, pending
+    ):
+        """#530: RFC 8628 §3.5 sends authorization_pending as a JSON 400, but
+        a 200 error body or a form body must not end the flow either."""
+        self._patch_store(tmp_path, monkeypatch)
+        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        httpx_mock.add_response(url=REG_URL, json={"client_id": "cid"})
+        httpx_mock.add_response(url=DEVICE_AUTH_URL, json=_da_response())
+        httpx_mock.add_response(url=TOKEN_URL, **pending)
+        httpx_mock.add_response(
+            url=TOKEN_URL, json={"access_token": "acc", "token_type": "Bearer"}
+        )
+        data = _run_device_authorization_flow(
+            MCP_URL, httpx.Client(), metadata=_device_meta(), cached=None
+        )
+        assert data.access_token == "acc"
+
+    def test_slow_down_on_a_200_raises_the_interval(
+        self, httpx_mock, tmp_path, monkeypatch
+    ):
+        self._patch_store(tmp_path, monkeypatch)
+        sleeps = []
+        monkeypatch.setattr(time, "sleep", sleeps.append)
+        httpx_mock.add_response(url=REG_URL, json={"client_id": "cid"})
+        httpx_mock.add_response(url=DEVICE_AUTH_URL, json=_da_response())
+        httpx_mock.add_response(url=TOKEN_URL, json={"error": "slow_down"})
+        httpx_mock.add_response(
+            url=TOKEN_URL, json={"access_token": "acc", "token_type": "Bearer"}
+        )
+        _run_device_authorization_flow(
+            MCP_URL, httpx.Client(), metadata=_device_meta(), cached=None
+        )
+        assert sleeps == [1 + 5]  # interval 1, raised by 5 (RFC 8628 §3.5)
+
+    def test_access_denied_on_a_200_ends_the_flow_by_name(
+        self, httpx_mock, tmp_path, monkeypatch
+    ):
+        self._patch_store(tmp_path, monkeypatch)
+        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        httpx_mock.add_response(url=REG_URL, json={"client_id": "cid"})
+        httpx_mock.add_response(url=DEVICE_AUTH_URL, json=_da_response())
+        httpx_mock.add_response(url=TOKEN_URL, json={"error": "access_denied"})
+        with pytest.raises(RuntimeError, match="Device flow failed: access_denied"):
+            _run_device_authorization_flow(
+                MCP_URL, httpx.Client(), metadata=_device_meta(), cached=None
+            )
+
+    def test_a_form_400_error_description_is_surfaced(
+        self, httpx_mock, tmp_path, monkeypatch
+    ):
+        self._patch_store(tmp_path, monkeypatch)
+        monkeypatch.setattr(time, "sleep", lambda _s: None)
+        httpx_mock.add_response(url=REG_URL, json={"client_id": "cid"})
+        httpx_mock.add_response(url=DEVICE_AUTH_URL, json=_da_response())
+        httpx_mock.add_response(
+            url=TOKEN_URL,
+            status_code=400,
+            text="error=invalid_client&error_description=unknown+client",
+            headers=self._FORM,
+        )
+        with pytest.raises(RuntimeError, match="unknown client"):
+            _run_device_authorization_flow(
+                MCP_URL, httpx.Client(), metadata=_device_meta(), cached=None
+            )
+
     @pytest.mark.parametrize("body", [[], "nope", 7])
     def test_non_object_device_auth_body_raises(
         self, httpx_mock, tmp_path, monkeypatch, body
