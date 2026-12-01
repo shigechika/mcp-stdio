@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.46.11](https://github.com/shigechika/mcp-stdio/compare/v0.46.10...v0.46.11) (2026-12-01)
+
+
+### Bug Fixes
+
+* **oauth:** keep polling on a 200 or form-encoded device-flow pending answer ([#544](https://github.com/shigechika/mcp-stdio/issues/544)) ([890a868](https://github.com/shigechika/mcp-stdio/commit/890a8685a0662335abf3c53b75ea102b5c5944a5))
+
 ## [0.46.10](https://github.com/shigechika/mcp-stdio/compare/v0.46.9...v0.46.10) (2026-11-30)
 
 
