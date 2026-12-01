@@ -6393,14 +6393,37 @@ class TestDeviceAuthorizationFlow:
                 "text": "error=authorization_pending",
                 "headers": _FORM,
             },
+            # JSON under a form label must not hide the pending code.
+            {
+                "status_code": 400,
+                "text": '{"error": "authorization_pending"}',
+                "headers": _FORM,
+            },
+            # A busy endpoint says nothing about the grant: poll again.
+            {
+                "status_code": 503,
+                "text": "<html>busy</html>",
+                "headers": {"content-type": "text/html"},
+            },
+            {"status_code": 429},
+            {"status_code": 400, "json": {"error": "temporarily_unavailable"}},
         ],
-        ids=["200-json", "400-form", "200-form"],
+        ids=[
+            "200-json",
+            "400-form",
+            "200-form",
+            "400-json-labelled-form",
+            "503-html",
+            "429-empty",
+            "400-temporarily-unavailable",
+        ],
     )
-    def test_pending_in_a_non_standard_shape_keeps_polling(
+    def test_a_non_final_answer_keeps_polling(
         self, httpx_mock, tmp_path, monkeypatch, pending
     ):
         """#530: RFC 8628 §3.5 sends authorization_pending as a JSON 400, but
-        a 200 error body or a form body must not end the flow either."""
+        a 200 error body or a form body must not end the flow either, nor
+        may a transient 5xx / 429 / temporarily_unavailable answer."""
         self._patch_store(tmp_path, monkeypatch)
         monkeypatch.setattr(time, "sleep", lambda _s: None)
         httpx_mock.add_response(url=REG_URL, json={"client_id": "cid"})

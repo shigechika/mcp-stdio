@@ -1308,16 +1308,25 @@ def _token_body(resp: httpx.Response) -> dict[str, Any] | None:
     """The token endpoint's body as a dict, or None when it is not one.
 
     Reads a form-urlencoded body (first value per key) or a JSON object,
-    whatever the status, so an error code can be found in either shape.
+    whatever the status, so an error code can be found in either shape. A
+    body labelled form-urlencoded that yields neither ``error`` nor
+    ``access_token`` is tried as JSON too: a JSON body under the wrong label
+    must not hide its ``authorization_pending``.
     """
-    try:
-        if _is_form_urlencoded(resp):
+    form: dict[str, Any] | None = None
+    if _is_form_urlencoded(resp):
+        try:
             qs = parse_qs(resp.text, keep_blank_values=True)
-            return {k: (v[0] if v else "") for k, v in qs.items()}
+        except Exception:
+            qs = {}
+        form = {k: (v[0] if v else "") for k, v in qs.items()}
+        if "error" in form or "access_token" in form:
+            return form
+    try:
         body = resp.json()
     except Exception:
-        return None
-    return body if isinstance(body, dict) else None
+        return form
+    return body if isinstance(body, dict) else form
 
 
 def _parse_token_response(resp: httpx.Response) -> dict[str, Any]:
@@ -2569,9 +2578,22 @@ def _run_device_authorization_flow(
             log("device flow token obtained and saved")
             return data
 
+        if (
+            tok_resp.status_code == 429
+            or tok_resp.status_code >= 500
+            or (body is not None and body.get("error") == "temporarily_unavailable")
+        ):
+            # A busy or briefly failing token endpoint says nothing about the
+            # grant, and the device code is still valid: wait and poll again,
+            # like a transport error above, until the code expires.
+            log(f"device flow poll: token endpoint busy (HTTP {tok_resp.status_code})")
+            _poll_sleep()
+            continue
+
         if body is None:
-            # Neither a JSON object nor a form body. raise_for_status fails a 4xx/5xx; a non-compliant
-            # 2xx-non-200 / 3xx (which raise_for_status would NOT catch, being
+            # Neither a JSON object nor a form body. raise_for_status fails
+            # a 4xx/5xx; a non-compliant 2xx-non-200 / 3xx (which
+            # raise_for_status would NOT catch, being
             # <400) would otherwise spin to the device-code deadline — fast-fail
             # it by name instead of wasting the code's whole lifetime.
             tok_resp.raise_for_status()
