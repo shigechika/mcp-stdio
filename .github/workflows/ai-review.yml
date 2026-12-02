@@ -10,18 +10,30 @@ name: AI review
 on:
   pull_request:
     types: [opened, reopened, ready_for_review, synchronize]
+  workflow_dispatch:
+    inputs:
+      pr-number:
+        description: "Pull request number to review"
+        required: true
+      force:
+        description: "Review even if the current head was already reviewed"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
   pull-requests: write
 
 concurrency:
-  group: ai-review-${{ github.event.pull_request.number }}
+  group: ai-review-${{ github.event.pull_request.number || inputs.pr-number }}
   cancel-in-progress: true
 
 jobs:
   review:
     uses: shigechika/ai-review/.github/workflows/ai-review.yml@v1
+    with:
+      pr-number: ${{ inputs.pr-number }}
+      force: ${{ inputs.force || false }}
     secrets:
       AI_REVIEW_ENDPOINT: ${{ secrets.AI_REVIEW_ENDPOINT }}
       AI_REVIEW_API_KEY: ${{ secrets.AI_REVIEW_API_KEY }}
